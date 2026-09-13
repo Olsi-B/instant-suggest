@@ -1,0 +1,29 @@
+# Build output. `make build` drops the binaries in the repo root; the
+# Dockerfile builds its own copy inside the image.
+/instant-suggest
+/gen-popularity
+
+# air live-reload: tmp_dir in .air.toml. In the dev container this path
+# is a named volume, but a host-side `air` run writes here.
+/tmp/
+
+# Test and profiling artifacts (`make cover`, go test -cpuprofile, etc.).
+cover.out
+*.test
+*.prof
+
+# Generated corpora: ~100 MB each, over GitHub's per-file limit, and
+# reproducible with cmd/gen-popularity. Keep the directory so the
+# default -data path exists on a fresh checkout.
+/_data/*.jsonl
+
+# Editor, IDE, and local tooling state.
+.idea/
+.vscode/
+.DS_Store
+.claude/
+
+.env
+
+# Local compose overrides (CPUS, ...). Copy from .env.example.
+.env

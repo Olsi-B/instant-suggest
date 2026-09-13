@@ -1,0 +1,19 @@
+# Prebuilt host binaries (`make build`) and air output — the image builds
+# its own inside the build stage.
+instant-suggest
+gen-popularity
+tmp/
+
+# Local compose settings; the image is configured by CMD, not .env.
+.env
+
+# Editor / IDE / tooling state.
+.idea/
+.claude/
+
+# Docs and scratch notes are not needed in the build context.
+docs/
+
+# VCS metadata: not needed in the image, and go build would try to stamp
+# the binary from it (see -buildvcs in .air.toml).
+.git/

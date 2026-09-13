@@ -1,0 +1,266 @@
+package httpapi
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"testing"
+
+	"instant-suggest/internal/popularity"
+	"instant-suggest/internal/suggest"
+)
+
+// corpusDir is the directory of popularity files cmd/instant-suggest
+// serves by default, relative to this package. The handler benchmark
+// runs over the real corpora so the lookup under it has the shape it
+// has in production.
+const corpusDir = "../../_data"
+
+// handlerLoggingAt builds a handler over a small fixed corpus, with its
+// logger writing to the returned buffer at the given level.
+func handlerLoggingAt(t *testing.T, level slog.Level) (http.Handler, *bytes.Buffer) {
+	t.Helper()
+
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: level}))
+	s := suggest.New([]popularity.Entry{
+		{Query: "car rental", Score: 98213},
+		{Query: "cardigan", Score: 74110},
+	})
+	return New(s, logger), &logs
+}
+
+// TestHandlerLogsPerRequestOnlyAtDebug pins the serving default: the
+// per-request line is a write per keystroke, so it stays off unless the
+// operator asks for it.
+func TestHandlerLogsPerRequestOnlyAtDebug(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		level   slog.Level
+		wantLog bool
+	}{
+		"info suppresses the per-request line": {level: slog.LevelInfo, wantLog: false},
+		"warn suppresses the per-request line": {level: slog.LevelWarn, wantLog: false},
+		"debug emits the per-request line":     {level: slog.LevelDebug, wantLog: true},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			h, logs := handlerLoggingAt(t, tc.level)
+
+			req := httptest.NewRequest(http.MethodGet, "/v1/suggest?q=car&k=2", nil)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET /v1/suggest?q=car&k=2 = %d, want %d", rec.Code, http.StatusOK)
+			}
+			if got := logs.Len() > 0; got != tc.wantLog {
+				t.Errorf("handler logged = %v at %v, want %v (log: %s)",
+					got, tc.level, tc.wantLog, logs.String())
+			}
+		})
+	}
+}
+
+// TestHandlerDebugLineFields checks the line still carries what an
+// operator turns debug on for.
+func TestHandlerDebugLineFields(t *testing.T) {
+	t.Parallel()
+
+	h, logs := handlerLoggingAt(t, slog.LevelDebug)
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/suggest?q=car&k=2", nil)
+	h.ServeHTTP(httptest.NewRecorder(), req)
+
+	var line struct {
+		Msg     string `json:"msg"`
+		Method  string `json:"method"`
+		Query   string `json:"query"`
+		Latency string `json:"latency"`
+	}
+	if err := json.Unmarshal(logs.Bytes(), &line); err != nil {
+		t.Fatalf("parsing log line %q = %v, want no error", logs.String(), err)
+	}
+
+	if line.Msg == "" {
+		t.Errorf("log line has no message: %s", logs.String())
+	}
+	if line.Method != http.MethodGet {
+		t.Errorf("log line method = %q, want %q", line.Method, http.MethodGet)
+	}
+	if line.Query != "q=car&k=2" {
+		t.Errorf("log line query = %q, want %q", line.Query, "q=car&k=2")
+	}
+	if line.Latency == "" {
+		t.Errorf("log line has no latency: %s", logs.String())
+	}
+}
+
+func TestHandlerResponseHeaders(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		target     string
+		wantStatus int
+	}{
+		"a hit":           {target: "/v1/suggest?q=car&k=2", wantStatus: http.StatusOK},
+		"a miss":          {target: "/v1/suggest?q=zebra", wantStatus: http.StatusOK},
+		"a missing q":     {target: "/v1/suggest", wantStatus: http.StatusBadRequest},
+		"an invalid k":    {target: "/v1/suggest?q=car&k=0", wantStatus: http.StatusBadRequest},
+		"a non-numeric k": {target: "/v1/suggest?q=car&k=lots", wantStatus: http.StatusBadRequest},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			h, _ := handlerLoggingAt(t, slog.LevelInfo)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.target, nil))
+
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("GET %s = %d, want %d", tc.target, rec.Code, tc.wantStatus)
+			}
+			if got, want := rec.Header().Get("Content-Type"), "application/json; charset=utf-8"; got != want {
+				t.Errorf("GET %s Content-Type = %q, want %q", tc.target, got, want)
+			}
+			if got, want := rec.Header().Get("Content-Length"), strconv.Itoa(rec.Body.Len()); got != want {
+				t.Errorf("GET %s Content-Length = %q, want %q for a %d-byte body", tc.target, got, want, rec.Body.Len())
+			}
+			if !json.Valid(rec.Body.Bytes()) {
+				t.Errorf("GET %s wrote invalid JSON: %s", tc.target, rec.Body.String())
+			}
+		})
+	}
+}
+
+// TestHandlerMissWritesEmptyArray guards the shape a client parses: no
+// completions is an empty list, never a null.
+func TestHandlerMissWritesEmptyArray(t *testing.T) {
+	t.Parallel()
+
+	h, _ := handlerLoggingAt(t, slog.LevelInfo)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/suggest?q=zebra", nil))
+
+	var body struct {
+		Prefix  string `json:"prefix"`
+		Results []any  `json:"results"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("parsing %q = %v, want no error", rec.Body.String(), err)
+	}
+	if body.Prefix != "zebra" {
+		t.Errorf("prefix = %q, want %q", body.Prefix, "zebra")
+	}
+	if body.Results == nil {
+		t.Errorf("results = null, want [] (body: %s)", rec.Body.String())
+	}
+}
+
+// BenchmarkHandler measures a whole request: routing, query parsing,
+// the ranked lookup, and writing the body.
+//
+// Logs go to io.Discard, so the debug case is the floor for that
+// setting — a real destination costs a write syscall on top.
+func BenchmarkHandler(b *testing.B) {
+	corpora, err := popularity.Files(corpusDir)
+	if err != nil {
+		b.Fatalf("popularity.Files(%q) = %v, want no error", corpusDir, err)
+	}
+	s, err := suggest.NewFromSeq(popularity.AllFiles(corpora...))
+	if err != nil {
+		b.Fatalf("suggest.NewFromSeq(AllFiles(%q)) = %v, want no error", corpora, err)
+	}
+
+	levels := []struct {
+		name  string
+		level slog.Level
+	}{
+		{"info, the serving default", slog.LevelInfo},
+		{"debug, opted in", slog.LevelDebug},
+	}
+	targets := []struct {
+		name   string
+		target string
+	}{
+		{"full k over a wide subtree", "/v1/suggest?q=b&k=10"},
+		{"default k over a mid subtree", "/v1/suggest?q=car"},
+		{"a miss", "/v1/suggest?q=zqx"},
+	}
+
+	for _, lv := range levels {
+		for _, tg := range targets {
+			b.Run(lv.name+"/"+tg.name, func(b *testing.B) {
+				h := New(s, slog.New(slog.NewJSONHandler(io.Discard, &slog.HandlerOptions{Level: lv.level})))
+				req := httptest.NewRequest(http.MethodGet, tg.target, nil)
+
+				b.ReportAllocs()
+				for b.Loop() {
+					h.ServeHTTP(httptest.NewRecorder(), req)
+				}
+			})
+		}
+	}
+}
+
+func TestProbeEndpoints(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		method     string
+		target     string
+		wantStatus int
+	}{
+		"health":                {method: http.MethodGet, target: "/healthz", wantStatus: http.StatusOK},
+		"ready":                 {method: http.MethodGet, target: "/readyz", wantStatus: http.StatusOK},
+		"health rejects a POST": {method: http.MethodPost, target: "/healthz", wantStatus: http.StatusMethodNotAllowed},
+		"ready rejects a POST":  {method: http.MethodPost, target: "/readyz", wantStatus: http.StatusMethodNotAllowed},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			h, logs := handlerLoggingAt(t, slog.LevelDebug)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.target, nil))
+
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("%s %s = %d, want %d", tc.method, tc.target, rec.Code, tc.wantStatus)
+			}
+			if tc.wantStatus != http.StatusOK {
+				return
+			}
+
+			var body struct {
+				Status string `json:"status"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("parsing %q = %v, want no error", rec.Body.String(), err)
+			}
+			if body.Status != "ok" {
+				t.Errorf("%s %s status = %q, want %q", tc.method, tc.target, body.Status, "ok")
+			}
+			if got, want := rec.Header().Get("Content-Type"), "application/json; charset=utf-8"; got != want {
+				t.Errorf("%s %s Content-Type = %q, want %q", tc.method, tc.target, got, want)
+			}
+			if got, want := rec.Header().Get("Content-Length"), strconv.Itoa(rec.Body.Len()); got != want {
+				t.Errorf("%s %s Content-Length = %q, want %q", tc.method, tc.target, got, want)
+			}
+			// Probes fire every few seconds for the life of the process;
+			// they must not fill the log even when per-request lines are on.
+			if logs.Len() > 0 {
+				t.Errorf("%s %s logged at debug: %s", tc.method, tc.target, logs.String())
+			}
+		})
+	}
+}

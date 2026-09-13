@@ -1,0 +1,30 @@
+services:
+  instant-suggest:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: dev
+    image: instant-suggest:dev
+    container_name: instant-suggest-dev
+    ports:
+      - "${PORT}:8080"
+    deploy:
+      resources:
+        limits:
+          cpus: "${CPUS}"
+          memory: "${MEMORY}"
+        reservations:
+          memory: 256m
+    volumes:
+      # Live source: air rebuilds and restarts on every .go change.
+      - .:/src
+      # Named volumes so build output and module/build caches don't leak
+      # into the bind-mounted host directory or get discarded between runs.
+      - air-tmp:/src/tmp
+      - go-mod-cache:/go/pkg/mod
+      - go-build-cache:/root/.cache/go-build
+
+volumes:
+  air-tmp:
+  go-mod-cache:
+  go-build-cache:
