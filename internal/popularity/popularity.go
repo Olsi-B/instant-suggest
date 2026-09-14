@@ -74,7 +74,7 @@ func All(path string) iter.Seq2[Entry, error] {
 			yield(Entry{}, err)
 			return
 		}
-		defer f.Close()
+		defer func() { _ = f.Close() }()
 
 		scanner := newScanner(f)
 		lineNo := 0
@@ -135,7 +135,7 @@ func Lines(path string) iter.Seq2[string, error] {
 			yield("", err)
 			return
 		}
-		defer f.Close()
+		defer func() { _ = f.Close() }()
 
 		scanner := newScanner(f)
 		for scanner.Scan() {
@@ -225,7 +225,7 @@ func ReadHeader(path string) (Header, error) {
 	if err != nil {
 		return header, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	scanner := newScanner(f)
 	lineNo := 0
@@ -268,7 +268,7 @@ func Load(path string) (Header, []Entry, error) {
 	if err != nil {
 		return header, nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	scanner := newScanner(f)
 

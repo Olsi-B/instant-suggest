@@ -1,7 +1,6 @@
 package index
 
 import (
-	"fmt"
 	"hash/fnv"
 	"sort"
 	"strings"
@@ -374,7 +373,7 @@ func FuzzRankedTreeTopK(f *testing.F) {
 // that distinct keys frequently tie.
 func scoreOf(key string) float64 {
 	h := fnv.New32a()
-	fmt.Fprint(h, key)
+	h.Write([]byte(key))
 	return float64(h.Sum32() % 5)
 }
 
