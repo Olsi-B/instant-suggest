@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -50,11 +51,9 @@ func main() {
 
 	var dataPaths pathList
 	flag.Var(&dataPaths, "data", "path to a JSONL popularity file, or a directory of them; repeat to index several (default "+defaultData.String()+")")
-
 	// Info level by default. Make it Debug so per-request lines are shown.
 	var logLevel slog.Level
 	flag.TextVar(&logLevel, "log-level", slog.LevelInfo, "minimum log level: debug, info, warn, or error")
-
 	flag.Parse()
 
 	if len(dataPaths) == 0 {
@@ -62,51 +61,19 @@ func main() {
 	}
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel}))
-
 	logger.Info("building the index...")
-
-	// A -data entry may name a directory, which stands for the .jsonl
-	// files in it, so the paths to index are resolved before anything
-	// reads them.
-	var corpora []string
-	for _, path := range dataPaths {
-		found, err := popularity.Files(path)
-		if err != nil {
-			logger.Error("finding popularity files", slog.String("data_path", path), slog.Any("error", err))
-			os.Exit(1)
-		}
-		corpora = append(corpora, found...)
-	}
-
-	// Every corpus is opened up front, so an unreadable one fails now
-	// rather than part-way through indexing. The files describe one
-	// offline build, so the first file's metadata is the one reported.
-	var header popularity.Header
-	for i, path := range corpora {
-		h, err := popularity.ReadHeader(path)
-		if err != nil {
-			logger.Error("reading popularity header", slog.String("data_path", path), slog.Any("error", err))
-			os.Exit(1)
-		}
-		if i == 0 {
-			header = h
-		}
-	}
-
-	// Streamed rather than loaded into a slice first: the corpus is
-	// only ever one entry plus the index being built.
-	start := time.Now()
-	suggester, err := suggest.NewFromSeq(popularity.AllFiles(corpora...))
+	loaded, err := loadIndex(dataPaths)
 	if err != nil {
-		logger.Error("indexing popularity data", slog.Any("error", err))
+		logger.Error("loading the index", slog.Any("error", err))
 		os.Exit(1)
 	}
 	logger.Info("indexed queries",
-		slog.Any("data_paths", corpora),
-		slog.Int("count", suggester.Len()),
-		slog.String("generated_at", header.GeneratedAt),
-		slog.String("elapsed", time.Since(start).String()),
+		slog.Any("data_paths", loaded.corpora),
+		slog.Int("count", loaded.suggester.Len()),
+		slog.String("generated_at", loaded.header.GeneratedAt),
+		slog.String("elapsed", loaded.elapsed.String()),
 	)
+	suggester := loaded.suggester
 
 	// IdleTimeout is set explicitly because a zero value falls back to
 	// ReadTimeout: without it, adding ReadTimeout below would quietly
@@ -157,4 +124,64 @@ func main() {
 		}
 		logger.Info("stopped")
 	}
+}
+
+// loadedIndex is one complete load of the corpora: the index built from
+// them and what an operator wants to know about it.
+type loadedIndex struct {
+	suggester *suggest.Suggester
+	// corpora is every file that went into the index, in the order it
+	// was read.
+	corpora []string
+	// header is the first corpus's metadata. The files describe one
+	// offline build, so one header stands for all of them.
+	header popularity.Header
+	// elapsed is how long the build took, excluding resolving and
+	// checking the files.
+	elapsed time.Duration
+}
+
+// loadIndex builds a Suggester from every popularity file under dataPaths.
+// The returned error names the path that failed. Nothing is served
+// from a partial load: the first unreadable file fails the whole call.
+func loadIndex(dataPaths []string) (*loadedIndex, error) {
+	// A -data entry may name a directory, which stands for the .jsonl
+	// files in it, so the paths to index are resolved before anything
+	// reads them.
+	var corpora []string
+	for _, path := range dataPaths {
+		found, err := popularity.Files(path)
+		if err != nil {
+			return nil, fmt.Errorf("find popularity files under %s: %w", path, err)
+		}
+		corpora = append(corpora, found...)
+	}
+
+	// Every corpus is opened up front, so an unreadable one fails now
+	// rather than part-way through indexing.
+	var header popularity.Header
+	for i, path := range corpora {
+		h, err := popularity.ReadHeader(path)
+		if err != nil {
+			return nil, fmt.Errorf("read popularity header of %s: %w", path, err)
+		}
+		if i == 0 {
+			header = h
+		}
+	}
+
+	// Streamed rather than loaded into a slice first: the corpus is
+	// only ever one entry plus the index being built.
+	start := time.Now()
+	suggester, err := suggest.NewFromSeq(popularity.AllFiles(corpora...))
+	if err != nil {
+		return nil, fmt.Errorf("index popularity data: %w", err)
+	}
+
+	return &loadedIndex{
+		suggester: suggester,
+		corpora:   corpora,
+		header:    header,
+		elapsed:   time.Since(start),
+	}, nil
 }
