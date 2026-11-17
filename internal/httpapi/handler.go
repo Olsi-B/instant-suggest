@@ -2,7 +2,9 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -43,12 +45,6 @@ const (
 
 // suggestResponse is the body returned by a successful suggest call,
 // and errorResponse the body returned by a failed one.
-//
-// Neither is marshalled at request time: writeSuggest and writeError
-// append the same bytes directly, because reflection costs latency.
-// The structs stay as the declarative definition of the
-// wire format, and TestResponseBytesMatchEncodingJSON holds the writers
-// to whatever encoding/json would have produced from them.
 type suggestResponse struct {
 	Prefix  string               `json:"prefix"`
 	Results []suggest.Completion `json:"results"`
@@ -58,65 +54,50 @@ type errorResponse struct {
 	Error string `json:"error"`
 }
 
+// statusResponse is the body of /healthz and /readyz. Only /readyz sets
+// the identity fields, and only those the process has.
+type statusResponse struct {
+	Status  string `json:"status"`
+	BuildID string `json:"build_id,omitempty"`
+	// TableVersion is a pointer so it is reported alongside a build id
+	// even when the version is zero, and left out without one.
+	TableVersion *int          `json:"table_version,omitempty"`
+	Shard        string        `json:"shard,omitempty"`
+	Ranges       []shard.Range `json:"ranges,omitempty"`
+}
+
+// internalErrorBody is written when a response cannot be encoded, so
+// that path does not depend on the encoder that just failed.
+var internalErrorBody = []byte("{\"error\":\"internal error\"}\n")
+
 type handler struct {
 	s      Suggester
 	logger *slog.Logger
 	id     Identity
-	// readyBody is the /readyz answer, built once: the identity never
-	// changes while the process runs.
-	readyBody []byte
 }
 
 // New returns the handler serving s. id describes the index it holds;
 // pass the zero Identity for an unsharded process.
 func New(s Suggester, logger *slog.Logger, id Identity) http.Handler {
-	h := &handler{s: s, logger: logger, id: id, readyBody: readyBody(id)}
+	h := &handler{s: s, logger: logger, id: id}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/suggest", h.handleSuggest)
-	mux.HandleFunc("GET /healthz", handleHealth)
+	mux.HandleFunc("GET /healthz", h.handleHealth)
 	mux.HandleFunc("GET /readyz", h.handleReady)
 	return mux
 }
 
-var okBody = []byte("{\"status\":\"ok\"}\n")
-
-// readyBody is okBody with the identity's set fields added, in the
-// same hand-built form the other bodies use.
-func readyBody(id Identity) []byte {
-	buf := []byte(`{"status":"ok"`)
-	if id.BuildID != "" {
-		buf = append(buf, `,"build_id":`...)
-		buf = appendJSONString(buf, id.BuildID)
-		buf = append(buf, `,"table_version":`...)
-		buf = strconv.AppendInt(buf, int64(id.TableVersion), 10)
-	}
-	if id.Shard != "" {
-		buf = append(buf, `,"shard":`...)
-		buf = appendJSONString(buf, id.Shard)
-	}
-	if len(id.Ranges) > 0 {
-		buf = append(buf, `,"ranges":[`...)
-		for i, r := range id.Ranges {
-			if i > 0 {
-				buf = append(buf, ',')
-			}
-			buf = append(buf, `{"lo":`...)
-			buf = appendJSONString(buf, r.Lo)
-			buf = append(buf, `,"hi":`...)
-			buf = appendJSONString(buf, r.Hi)
-			buf = append(buf, '}')
-		}
-		buf = append(buf, ']')
-	}
-	return append(buf, "}\n"...)
+func (h *handler) handleHealth(w http.ResponseWriter, r *http.Request) {
+	h.writeJSON(w, r, http.StatusOK, statusResponse{Status: "ok"})
 }
 
-func handleHealth(w http.ResponseWriter, _ *http.Request) {
-	writeBody(w, http.StatusOK, okBody)
-}
-
-func (h *handler) handleReady(w http.ResponseWriter, _ *http.Request) {
-	writeBody(w, http.StatusOK, h.readyBody)
+func (h *handler) handleReady(w http.ResponseWriter, r *http.Request) {
+	body := statusResponse{Status: "ok", Shard: h.id.Shard, Ranges: h.id.Ranges}
+	if h.id.BuildID != "" {
+		body.BuildID = h.id.BuildID
+		body.TableVersion = &h.id.TableVersion
+	}
+	h.writeJSON(w, r, http.StatusOK, body)
 }
 
 // GET /v1/suggest?q=<term>&k=<count>.
@@ -139,7 +120,7 @@ func (h *handler) handleSuggest(w http.ResponseWriter, r *http.Request) {
 		prefix = query.Get("term")
 	}
 	if strings.TrimSpace(prefix) == "" {
-		writeError(w, http.StatusBadRequest, "missing required query parameter \"q\"")
+		h.writeJSON(w, r, http.StatusBadRequest, errorResponse{Error: "missing required query parameter \"q\""})
 		return
 	}
 
@@ -147,7 +128,7 @@ func (h *handler) handleSuggest(w http.ResponseWriter, r *http.Request) {
 	if raw := query.Get("k"); raw != "" {
 		parsed, err := strconv.Atoi(raw)
 		if err != nil || parsed < 1 {
-			writeError(w, http.StatusBadRequest, "parameter \"k\" must be a positive integer")
+			h.writeJSON(w, r, http.StatusBadRequest, errorResponse{Error: "parameter \"k\" must be a positive integer"})
 			return
 		}
 		k = min(suggest.MaxK, parsed)
@@ -158,5 +139,39 @@ func (h *handler) handleSuggest(w http.ResponseWriter, r *http.Request) {
 		header.Set(HeaderBuildID, h.id.BuildID)
 		header.Set(HeaderTableVersion, strconv.Itoa(h.id.TableVersion))
 	}
-	writeSuggest(w, suggestResponse{Prefix: prefix, Results: h.s.TopK(r.Context(), prefix, k)})
+	results := h.s.TopK(r.Context(), prefix, k)
+	if results == nil {
+		// encoding/json writes a nil slice as null; clients parse no
+		// completions as an empty list.
+		results = []suggest.Completion{}
+	}
+	h.writeJSON(w, r, http.StatusOK, suggestResponse{Prefix: prefix, Results: results})
+}
+
+// writeJSON writes v as the whole response body. The body is encoded in
+// full before anything is sent, so Content-Length can be set and a value
+// that cannot be encoded becomes a 500 instead of a truncated 200. The
+// only such value today is a non-finite score, which JSON cannot express.
+func (h *handler) writeJSON(w http.ResponseWriter, r *http.Request, status int, v any) {
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(v); err != nil {
+		h.logger.ErrorContext(r.Context(), "encoding response",
+			slog.String("path", r.URL.Path),
+			slog.Any("error", err),
+		)
+		writeBody(w, http.StatusInternalServerError, internalErrorBody)
+		return
+	}
+	writeBody(w, status, buf.Bytes())
+}
+
+func writeBody(w http.ResponseWriter, status int, body []byte) {
+	header := w.Header()
+	header.Set("Content-Type", "application/json; charset=utf-8")
+	header.Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(status)
+
+	// A failed write means the client has gone, and the status is
+	// already sent; there is no one left to report it to.
+	_, _ = w.Write(body)
 }

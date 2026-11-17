@@ -2,9 +2,11 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -165,6 +167,54 @@ func TestHandlerMissWritesEmptyArray(t *testing.T) {
 	}
 	if body.Results == nil {
 		t.Errorf("results = null, want [] (body: %s)", rec.Body.String())
+	}
+}
+
+// fixedSuggester answers every prefix with the same completions.
+type fixedSuggester []suggest.Completion
+
+func (f fixedSuggester) TopK(context.Context, string, int) []suggest.Completion { return f }
+
+// TestHandlerUnencodableScoreIs500 covers the one value JSON cannot
+// express: a non-finite score must fail the request loudly, not reach the
+// client as a 200 with a body it cannot parse.
+func TestHandlerUnencodableScoreIs500(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]float64{
+		"NaN":               math.NaN(),
+		"positive infinity": math.Inf(1),
+		"negative infinity": math.Inf(-1),
+	}
+
+	for name, score := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var logs bytes.Buffer
+			logger := slog.New(slog.NewJSONHandler(&logs, nil))
+			h := New(fixedSuggester{{Query: "car rental", Score: score}}, logger, Identity{})
+
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/suggest?q=car", nil))
+
+			if rec.Code != http.StatusInternalServerError {
+				t.Fatalf("GET /v1/suggest?q=car with score %v = %d, want %d", score, rec.Code, http.StatusInternalServerError)
+			}
+			var body errorResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("parsing %q = %v, want no error", rec.Body.String(), err)
+			}
+			if body.Error == "" {
+				t.Errorf("GET /v1/suggest?q=car with score %v body = %s, want an error message", score, rec.Body.String())
+			}
+			if got, want := rec.Header().Get("Content-Length"), strconv.Itoa(rec.Body.Len()); got != want {
+				t.Errorf("GET /v1/suggest?q=car with score %v Content-Length = %q, want %q", score, got, want)
+			}
+			if !strings.Contains(logs.String(), `"level":"ERROR"`) {
+				t.Errorf("GET /v1/suggest?q=car with score %v logged %q, want an ERROR line", score, logs.String())
+			}
+		})
 	}
 }
 
