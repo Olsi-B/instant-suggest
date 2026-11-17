@@ -8,9 +8,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 
 	"instant-suggest/internal/popularity"
+	"instant-suggest/internal/shard"
 	"instant-suggest/internal/suggest"
 )
 
@@ -31,7 +33,7 @@ func handlerLoggingAt(t *testing.T, level slog.Level) (http.Handler, *bytes.Buff
 		{Query: "car rental", Score: 98213},
 		{Query: "cardigan", Score: 74110},
 	})
-	return New(s, logger), &logs
+	return New(s, logger, Identity{}), &logs
 }
 
 // TestHandlerLogsPerRequestOnlyAtDebug pins the serving default: the
@@ -200,7 +202,7 @@ func BenchmarkHandler(b *testing.B) {
 	for _, lv := range levels {
 		for _, tg := range targets {
 			b.Run(lv.name+"/"+tg.name, func(b *testing.B) {
-				h := New(s, slog.New(slog.NewJSONHandler(io.Discard, &slog.HandlerOptions{Level: lv.level})))
+				h := New(s, slog.New(slog.NewJSONHandler(io.Discard, &slog.HandlerOptions{Level: lv.level})), Identity{})
 				req := httptest.NewRequest(http.MethodGet, tg.target, nil)
 
 				b.ReportAllocs()
@@ -260,6 +262,61 @@ func TestProbeEndpoints(t *testing.T) {
 			// they must not fill the log even when per-request lines are on.
 			if logs.Len() > 0 {
 				t.Errorf("%s %s logged at debug: %s", tc.method, tc.target, logs.String())
+			}
+		})
+	}
+}
+
+func TestIdentity(t *testing.T) {
+	t.Parallel()
+
+	s := suggest.New([]popularity.Entry{{Query: "car rental", Score: 98213}})
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+
+	tests := map[string]struct {
+		id          Identity
+		wantReady   string
+		wantHeaders map[string]string
+	}{
+		"unsharded reports nothing": {
+			id:          Identity{},
+			wantReady:   `{"status":"ok"}`,
+			wantHeaders: map[string]string{HeaderBuildID: "", HeaderTableVersion: ""},
+		},
+		"a shard reports build, table, shard and ranges": {
+			id: Identity{BuildID: "b1", TableVersion: 7, Shard: "s0",
+				Ranges: []shard.Range{{Lo: "a", Hi: "e"}, {Lo: "\u0080", Hi: ""}}},
+			wantReady:   `{"status":"ok","build_id":"b1","table_version":7,"shard":"s0","ranges":[{"lo":"a","hi":"e"},{"lo":"` + "\u0080" + `","hi":""}]}`,
+			wantHeaders: map[string]string{HeaderBuildID: "b1", HeaderTableVersion: "7"},
+		},
+		"a router reports build and table only": {
+			id:          Identity{BuildID: "b1", TableVersion: 7},
+			wantReady:   `{"status":"ok","build_id":"b1","table_version":7}`,
+			wantHeaders: map[string]string{HeaderBuildID: "b1", HeaderTableVersion: "7"},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			h := New(s, logger, tc.id)
+
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+			if got := strings.TrimSpace(rec.Body.String()); got != tc.wantReady {
+				t.Errorf("GET /readyz body = %s, want %s", got, tc.wantReady)
+			}
+			if !json.Valid(rec.Body.Bytes()) {
+				t.Errorf("GET /readyz body is not valid JSON: %s", rec.Body.String())
+			}
+
+			rec = httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/suggest?q=car", nil))
+			for header, want := range tc.wantHeaders {
+				if got := rec.Header().Get(header); got != want {
+					t.Errorf("GET /v1/suggest header %s = %q, want %q", header, got, want)
+				}
 			}
 		})
 	}

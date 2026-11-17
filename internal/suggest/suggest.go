@@ -1,6 +1,7 @@
 package suggest
 
 import (
+	"context"
 	"iter"
 	"strings"
 
@@ -40,7 +41,7 @@ type Suggester struct {
 func New(entries []popularity.Entry) *Suggester {
 	s := newSuggester()
 	for _, e := range entries {
-		s.tree.Insert(normalize(e.Query), e.Score)
+		s.tree.Insert(Normalize(e.Query), e.Score)
 	}
 	return s
 }
@@ -58,7 +59,7 @@ func NewFromSeq(seq iter.Seq2[popularity.Entry, error]) (*Suggester, error) {
 		if err != nil {
 			return nil, err
 		}
-		s.tree.Insert(normalize(e.Query), e.Score)
+		s.tree.Insert(Normalize(e.Query), e.Score)
 	}
 	return s, nil
 }
@@ -72,19 +73,27 @@ func (s *Suggester) Len() int {
 	return s.tree.Len()
 }
 
-func normalize(s string) string {
+// Normalize returns the form of a query the index is keyed on: trimmed
+// of surrounding space and lowercased. Every path into the index goes
+// through it, and so must anything that decides where a key lives —
+// the shard ranges compare this form, not the raw query.
+func Normalize(s string) string {
 	return strings.ToLower(strings.TrimSpace(s))
 }
 
 // TopK returns the k highest-scoring terms starting with prefix,
 // ordered by score descending and then by query for a stable result.
 // It returns at most MaxK of them, whatever k is.
-func (s *Suggester) TopK(prefix string, k int) []Completion {
+//
+// The lookup is an in-memory walk that never blocks, so ctx is not
+// consulted; it is part of the signature because the HTTP edge calls
+// remote lookups through the same one.
+func (s *Suggester) TopK(_ context.Context, prefix string, k int) []Completion {
 	if k <= 0 {
 		return nil
 	}
 
-	ranked := s.tree.TopK(normalize(prefix), k)
+	ranked := s.tree.TopK(Normalize(prefix), k)
 	if len(ranked) == 0 {
 		return nil
 	}

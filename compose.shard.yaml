@@ -1,0 +1,124 @@
+# Sharded local run: shards cut by shards/table.json at image build time,
+# router in front. Limits are sized for one podman machine,
+# not production: GOMEMLIMIT ~1.15x resting size (re-measure via
+# /debug/runtime after a table change), GOGC=off on shards since their heap
+# is static, GOMAXPROCS=1 to avoid CFS throttling on a one-CPU quota, and
+# 606x publishes pprof for profiling from the host — never in production.
+
+x-shard-build: &shard-build
+  context: .
+  dockerfile: Containerfile
+  target: shard
+
+x-shard: &shard
+  restart: unless-stopped
+  cpus: "1"
+
+services:
+  s0:
+    <<: *shard
+    image: instant-suggest:shard-s0
+    build: { <<: *shard-build, args: { SHARD: s0 } }
+    environment: {
+      GOMEMLIMIT: 470MiB,
+      GOGC: "off",
+      GOMAXPROCS: 1
+    }
+    ports: [ "6060:6060" ]
+    command: [ "-addr", ":8080", "-debug-addr", ":6060", "-manifest", "/app/data/manifest.json", "-shard", "s0", "-log-level", "${LOG_LEVEL:-info}" ]
+
+  s1:
+    <<: *shard
+    image: instant-suggest:shard-s1
+    build: { <<: *shard-build, args: { SHARD: s1 } }
+    environment: {
+      GOMEMLIMIT: 470MiB,
+      GOGC: "off",
+      GOMAXPROCS: 1
+    }
+    ports: [ "6061:6060" ]
+    command: [ "-addr", ":8080", "-debug-addr", ":6060", "-manifest", "/app/data/manifest.json", "-shard", "s1", "-log-level", "${LOG_LEVEL:-info}" ]
+
+  s2:
+    <<: *shard
+    image: instant-suggest:shard-s2
+    build: { <<: *shard-build, args: { SHARD: s2 } }
+    environment: {
+      GOMEMLIMIT: 470MiB,
+      GOGC: "off",
+      GOMAXPROCS: 1
+    }
+    ports: [ "6062:6060" ]
+    command: [ "-addr", ":8080", "-debug-addr", ":6060", "-manifest", "/app/data/manifest.json", "-shard", "s2", "-log-level", "${LOG_LEVEL:-info}" ]
+
+  s3:
+    <<: *shard
+    image: instant-suggest:shard-s3
+    build: { <<: *shard-build, args: { SHARD: s3 } }
+    environment: {
+      GOMEMLIMIT: 470MiB,
+      GOGC: "off",
+      GOMAXPROCS: 1
+    }
+    ports: [ "6063:6060" ]
+    command: [ "-addr", ":8080", "-debug-addr", ":6060", "-manifest", "/app/data/manifest.json", "-shard", "s3", "-log-level", "${LOG_LEVEL:-info}" ]
+
+  s4:
+    <<: *shard
+    image: instant-suggest:shard-s4
+    build: { <<: *shard-build, args: { SHARD: s4 } }
+    environment: {
+      GOMEMLIMIT: 470MiB,
+      GOGC: "off",
+      GOMAXPROCS: 1
+    }
+    ports: [ "6064:6060" ]
+    command: [ "-addr", ":8080", "-debug-addr", ":6060", "-manifest", "/app/data/manifest.json", "-shard", "s4", "-log-level", "${LOG_LEVEL:-info}" ]
+
+  s5:
+    <<: *shard
+    image: instant-suggest:shard-s5
+    build: { <<: *shard-build, args: { SHARD: s5 } }
+    environment: {
+      GOMEMLIMIT: 470MiB,
+      GOGC: "off",
+      GOMAXPROCS: 1
+    }
+    ports: [ "6065:6060" ]
+    command: [ "-addr", ":8080", "-debug-addr", ":6060", "-manifest", "/app/data/manifest.json", "-shard", "s5", "-log-level", "${LOG_LEVEL:-info}" ]
+
+  router:
+    build:
+      context: .
+      dockerfile: Containerfile
+      target: router
+    image: instant-suggest:router
+    restart: unless-stopped
+    environment:
+      GOMEMLIMIT: 512MiB
+    cpus: "4"
+    ports:
+      - "${PORT:-8080}:8080"
+      - "6066:6060"
+    depends_on: [ s0, s1, s2, s3, s4, s5 ]
+    command:
+      - "-addr"
+      - ":8080"
+      - "-debug-addr"
+      - ":6060"
+      - "-manifest"
+      - "/app/data/manifest.json"
+      - "-shard"
+      - "s0=http://s0:8080"
+      - "-shard"
+      - "s1=http://s1:8080"
+      - "-shard"
+      - "s2=http://s2:8080"
+      - "-shard"
+      - "s3=http://s3:8080"
+      - "-shard"
+      - "s4=http://s4:8080"
+      - "-shard"
+      - "s5=http://s5:8080"
+      - "-log-level"
+      - "${LOG_LEVEL:-info}"

@@ -139,7 +139,7 @@ func TestTopK(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			got := s.TopK(tc.prefix, tc.k)
+			got := s.TopK(t.Context(), tc.prefix, tc.k)
 			if len(got) != len(tc.want) {
 				t.Fatalf("TopK(%q, %d) = %v, want %v", tc.prefix, tc.k, got, tc.want)
 			}
@@ -169,7 +169,7 @@ func TestTopKCapsAtMaxK(t *testing.T) {
 
 	s := testSuggester(t, entries)
 
-	got := s.TopK("car", len(entries))
+	got := s.TopK(t.Context(), "car", len(entries))
 	if len(got) != MaxK {
 		t.Fatalf("len(TopK(%q, %d)) = %d, want %d", "car", len(entries), len(got), MaxK)
 	}
@@ -221,7 +221,7 @@ func TestNewFromSeqMatchesNew(t *testing.T) {
 	}
 
 	for _, prefix := range []string{"", "c", "car", "card", "cart", "zzz"} {
-		gotTop, wantTop := got.TopK(prefix, MaxK), want.TopK(prefix, MaxK)
+		gotTop, wantTop := got.TopK(t.Context(), prefix, MaxK), want.TopK(t.Context(), prefix, MaxK)
 		if len(gotTop) != len(wantTop) {
 			t.Errorf("TopK(%q, %d) from a sequence = %v, from a slice = %v", prefix, MaxK, gotTop, wantTop)
 			continue
@@ -281,13 +281,13 @@ func BenchmarkPrefixSearch(b *testing.B) {
 			// A prefix that stopped matching as the corpus changed would
 			// silently benchmark an early return instead of a lookup, so
 			// confirm the shape of the result once, outside the loop.
-			if got := len(s.TopK(tc.prefix, MaxK)) > 0; got != tc.wantHit {
+			if got := len(s.TopK(b.Context(), tc.prefix, MaxK)) > 0; got != tc.wantHit {
 				b.Fatalf("TopK(%q, %d) returned results = %v, want %v", tc.prefix, MaxK, got, tc.wantHit)
 			}
 
 			b.ReportAllocs()
 			for b.Loop() {
-				s.TopK(tc.prefix, MaxK)
+				s.TopK(b.Context(), tc.prefix, MaxK)
 			}
 		})
 	}

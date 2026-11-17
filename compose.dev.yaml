@@ -8,6 +8,8 @@ services:
     container_name: instant-suggest-dev
     ports:
       - "${PORT}:8080"
+      # pprof and /debug/runtime (-debug-addr in .air.toml).
+      - "6060:6060"
     deploy:
       resources:
         limits:

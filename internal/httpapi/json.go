@@ -9,8 +9,7 @@ import (
 )
 
 // responseBuffers hands out scratch space for building a response body.
-// Bodies run to a few hundred bytes and every request builds one, so
-// they are reused rather than allocated per request.
+// The allocation is reused by other incoming requests.
 var responseBuffers = sync.Pool{
 	New: func() any {
 		buf := make([]byte, 0, 512)
@@ -18,8 +17,7 @@ var responseBuffers = sync.Pool{
 	},
 }
 
-// writeSuggest writes body as JSON. A nil Results writes an empty
-// array, the same as an empty one.
+// writeSuggest writes body as JSON.
 func writeSuggest(w http.ResponseWriter, body suggestResponse) {
 	held := responseBuffers.Get().(*[]byte)
 	buf := (*held)[:0]
@@ -65,9 +63,6 @@ func writeBody(w http.ResponseWriter, status int, body []byte) {
 	header.Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(status)
 
-	// The status line is already committed, so a short or failed write
-	// means the client went away mid-response. Nothing here can act on
-	// that, and the connection is the server's to tear down.
 	_, _ = w.Write(body)
 }
 

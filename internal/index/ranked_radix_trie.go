@@ -94,7 +94,7 @@ func (t *RankedTree) Insert(key string, score float64) bool {
 	cand := Ranked{Key: key, Score: score}
 
 	// Every key lives in the root's subtree.
-	t.root.topK = mergeTopK(t.root.topK, cand, t.k)
+	t.root.topK = MergeTopK(t.root.topK, cand, t.k)
 
 	if key == "" {
 		isNew := !t.root.isEnd
@@ -128,7 +128,7 @@ func (t *RankedTree) Insert(key string, score float64) bool {
 		switch {
 		case lcp == len(child.prefix) && lcp == len(remaining):
 			// Exact match on the edge: key already exists at child.
-			child.topK = mergeTopK(child.topK, cand, t.k)
+			child.topK = MergeTopK(child.topK, cand, t.k)
 			isNew := !child.isEnd
 			child.isEnd = true
 			child.score = score
@@ -140,7 +140,7 @@ func (t *RankedTree) Insert(key string, score float64) bool {
 		case lcp == len(child.prefix):
 			// The child's whole edge is consumed; key is in its
 			// subtree, so record it before descending.
-			child.topK = mergeTopK(child.topK, cand, t.k)
+			child.topK = MergeTopK(child.topK, cand, t.k)
 			cur = child
 			remaining = remaining[lcp:]
 			continue
@@ -190,18 +190,22 @@ func (t *RankedTree) Insert(key string, score float64) bool {
 // child's cached ranking and cand gives the same answer as scanning
 // that subtree, because child's cache already holds its k best.
 //
-// The clone matters, mergeTopK rewrites the slice it is given, and
+// The clone matters, MergeTopK rewrites the slice it is given, and
 // child keeps using its own.
 func splitTopK(childTopK []Ranked, cand Ranked, k int) []Ranked {
-	return mergeTopK(slices.Clone(childTopK), cand, k)
+	return MergeTopK(slices.Clone(childTopK), cand, k)
 }
 
-// mergeTopK places cand into the best-first ranking list, keeping it
+// MergeTopK places cand into the best-first ranking list, keeping it
 // sorted and no longer than k, and returns the result. It may rewrite
 // list in place, so the caller must own it. A key already in the list
 // keeps its position rules but takes cand's score, so a key re-inserted
 // with a new score never appears twice.
-func mergeTopK(list []Ranked, cand Ranked, k int) []Ranked {
+//
+// It is the ranking rule of the tree, exported so a ranking kept outside
+// a tree — such as the router's short-prefix table — orders exactly as
+// the nodes do.
+func MergeTopK(list []Ranked, cand Ranked, k int) []Ranked {
 	for i, r := range list {
 		if r.Key == cand.Key {
 			list = slices.Delete(list, i, i+1)

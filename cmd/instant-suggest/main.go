@@ -12,15 +12,16 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
-	"net/http"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
 	"time"
 
+	"instant-suggest/internal/diag"
 	"instant-suggest/internal/httpapi"
 	"instant-suggest/internal/popularity"
+	"instant-suggest/internal/shard"
 	"instant-suggest/internal/suggest"
 )
 
@@ -47,22 +48,56 @@ func (p *pathList) Set(v string) error {
 
 func main() {
 	addr := flag.String("addr", ":8080", "address to listen on")
+	debugAddr := flag.String("debug-addr", "", "address for the pprof and runtime-counter endpoints; off when empty")
 	defaultData := pathList{"_data"}
 
 	var dataPaths pathList
-	flag.Var(&dataPaths, "data", "path to a JSONL popularity file, or a directory of them; repeat to index several (default "+defaultData.String()+")")
+	flag.Var(&dataPaths, "data", "path to a JSONL popularity file, or a directory of them; repeat to index several (default "+defaultData.String()+", or the shard's files from -manifest)")
+	manifestPath := flag.String("manifest", "", "manifest of a sharded build; requires -shard")
+	shardID := flag.String("shard", "", "which shard of -manifest this process holds")
 	// Info level by default. Make it Debug so per-request lines are shown.
 	var logLevel slog.Level
 	flag.TextVar(&logLevel, "log-level", slog.LevelInfo, "minimum log level: debug, info, warn, or error")
 	flag.Parse()
 
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel}))
+
+	var (
+		identity httpapi.Identity
+		table    *shard.Table
+	)
+	if (*manifestPath == "") != (*shardID == "") {
+		logger.Error("-manifest and -shard must be given together")
+		os.Exit(2)
+	}
+	if *manifestPath != "" {
+		m, err := shard.ReadManifest(*manifestPath)
+		if err != nil {
+			logger.Error("reading manifest", slog.Any("error", err))
+			os.Exit(1)
+		}
+		files, err := m.ShardFiles(shard.ID(*shardID))
+		if err != nil {
+			logger.Error("resolving shard files", slog.Any("error", err))
+			os.Exit(1)
+		}
+		table = &m.Table
+		identity = httpapi.Identity{
+			BuildID:      m.BuildID,
+			TableVersion: m.Version,
+			Shard:        *shardID,
+			Ranges:       m.RangesOf(shard.ID(*shardID)),
+		}
+		if len(dataPaths) == 0 {
+			dataPaths = files
+		}
+	}
 	if len(dataPaths) == 0 {
 		dataPaths = defaultData
 	}
 
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel}))
 	logger.Info("building the index...")
-	loaded, err := loadIndex(dataPaths)
+	loaded, err := loadIndex(dataPaths, table, shard.ID(*shardID))
 	if err != nil {
 		logger.Error("loading the index", slog.Any("error", err))
 		os.Exit(1)
@@ -72,57 +107,27 @@ func main() {
 		slog.Int("count", loaded.suggester.Len()),
 		slog.String("generated_at", loaded.header.GeneratedAt),
 		slog.String("elapsed", loaded.elapsed.String()),
+		slog.String("build_id", identity.BuildID),
+		slog.String("shard", identity.Shard),
 	)
-	suggester := loaded.suggester
-
-	// IdleTimeout is set explicitly because a zero value falls back to
-	// ReadTimeout: without it, adding ReadTimeout below would quietly
-	// cut keep-alive to 5s, and typeahead leans on connection reuse —
-	// a pause between keystrokes should not cost a new handshake.
-	//
-	// Read and write bounds are generous for what this endpoint actually does.
-	// They exist to cap slow clients.
-	srv := &http.Server{
-		Addr:              *addr,
-		Handler:           httpapi.New(suggester, logger),
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       5 * time.Second,
-		WriteTimeout:      5 * time.Second,
-		IdleTimeout:       90 * time.Second,
-		MaxHeaderBytes:    8 << 10,
-	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// Restore default signal handling as soon as the first signal
+	// lands, so a second Ctrl-C during a slow drain kills the process
+	// instead of being swallowed.
+	context.AfterFunc(ctx, stop)
 
-	// Buffered so the goroutine can report and exit even when the
-	// select below has already left on the signal branch.
-	serveErr := make(chan error, 1)
-	logger.Info("listening (try GET /v1/suggest?q=car; probes at /healthz and /readyz)", slog.String("addr", *addr))
-	go func() { serveErr <- srv.ListenAndServe() }()
-
-	select {
-	case err := <-serveErr:
-		if !errors.Is(err, http.ErrServerClosed) {
-			logger.Error("server exited", slog.Any("error", err))
-			os.Exit(1)
-		}
-
-	case <-ctx.Done():
-		// Restore default signal handling first, so a second Ctrl-C
-		// during a slow drain kills the process instead of being
-		// swallowed.
-		stop()
-		logger.Info("shutting down", slog.String("grace", shutdownGrace.String()))
-
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
-		defer cancel()
-
-		if err := srv.Shutdown(shutdownCtx); err != nil {
-			logger.Error("shutdown", slog.Any("error", err))
-			os.Exit(1)
-		}
-		logger.Info("stopped")
+	h := httpapi.New(loaded.suggester, logger, identity)
+	servers := []func(context.Context) error{
+		func(ctx context.Context) error { return httpapi.Serve(ctx, *addr, h, logger, shutdownGrace) },
+	}
+	if *debugAddr != "" {
+		servers = append(servers, func(ctx context.Context) error { return diag.Serve(ctx, *debugAddr, logger, shutdownGrace) })
+	}
+	if err := httpapi.ServeAll(ctx, servers...); err != nil {
+		logger.Error("server exited", slog.Any("error", err))
+		os.Exit(1)
 	}
 }
 
@@ -144,7 +149,12 @@ type loadedIndex struct {
 // loadIndex builds a Suggester from every popularity file under dataPaths.
 // The returned error names the path that failed. Nothing is served
 // from a partial load: the first unreadable file fails the whole call.
-func loadIndex(dataPaths []string) (*loadedIndex, error) {
+//
+// table, when set, is the boundary table the files were split with and
+// id the shard this process holds; an entry the table gives to another
+// shard fails the load the same way, because it means the process was
+// started with the wrong files or the wrong table.
+func loadIndex(dataPaths []string, table *shard.Table, id shard.ID) (*loadedIndex, error) {
 	// A -data entry may name a directory, which stands for the .jsonl
 	// files in it, so the paths to index are resolved before anything
 	// reads them.
@@ -173,7 +183,11 @@ func loadIndex(dataPaths []string) (*loadedIndex, error) {
 	// Streamed rather than loaded into a slice first: the corpus is
 	// only ever one entry plus the index being built.
 	start := time.Now()
-	suggester, err := suggest.NewFromSeq(popularity.AllFiles(corpora...))
+	entries := popularity.AllFiles(corpora...)
+	if table != nil {
+		entries = table.Assert(id, entries)
+	}
+	suggester, err := suggest.NewFromSeq(entries)
 	if err != nil {
 		return nil, fmt.Errorf("index popularity data: %w", err)
 	}

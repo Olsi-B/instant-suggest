@@ -1,25 +1,45 @@
-// Package httpapi serves suggest.Suggester over HTTP. It is the
-// process's edge: it parses the request, clamps k to what the index can
-// answer, and writes the body. No ranking or lookup logic lives here.
+// Package httpapi serves suggest.Suggester over HTTP.
 package httpapi
 
 import (
+	"context"
 	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"instant-suggest/internal/shard"
 	"instant-suggest/internal/suggest"
 )
 
 const defaultK = 5
 
-// suggester is what the handler needs from the domain: a ranked
-// prefix lookup. suggest.Suggester satisfies it.
-type suggester interface {
-	TopK(prefix string, k int) []suggest.Completion
+// Suggester is what the handler needs from the domain: a ranked prefix
+// lookup. suggest.Suggester answers it from memory and router.Router by
+// asking a shard, which is why it takes the request's context.
+type Suggester interface {
+	TopK(ctx context.Context, prefix string, k int) []suggest.Completion
 }
+
+// Identity is what a process in a sharded deployment reports about the
+// index it holds: on /readyz, so a rollout can wait for every shard to
+// be serving a build, and as headers on every suggest response, so a
+// router can refuse an answer from a shard on another table version.
+// The zero value is an unsharded process and reports nothing.
+type Identity struct {
+	BuildID      string
+	TableVersion int
+	// Shard and Ranges are set on a shard; a router leaves them empty.
+	Shard  string
+	Ranges []shard.Range
+}
+
+// Response headers that carry the Identity a suggest answer came from.
+const (
+	HeaderBuildID      = "X-Build-Id"
+	HeaderTableVersion = "X-Table-Version"
+)
 
 // suggestResponse is the body returned by a successful suggest call,
 // and errorResponse the body returned by a failed one.
@@ -39,33 +59,68 @@ type errorResponse struct {
 }
 
 type handler struct {
-	s      suggester
+	s      Suggester
 	logger *slog.Logger
+	id     Identity
+	// readyBody is the /readyz answer, built once: the identity never
+	// changes while the process runs.
+	readyBody []byte
 }
 
-func New(s suggester, logger *slog.Logger) http.Handler {
-	h := &handler{s: s, logger: logger}
+// New returns the handler serving s. id describes the index it holds;
+// pass the zero Identity for an unsharded process.
+func New(s Suggester, logger *slog.Logger, id Identity) http.Handler {
+	h := &handler{s: s, logger: logger, id: id, readyBody: readyBody(id)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/suggest", h.handleSuggest)
 	mux.HandleFunc("GET /healthz", handleHealth)
-	mux.HandleFunc("GET /readyz", handleReady)
+	mux.HandleFunc("GET /readyz", h.handleReady)
 	return mux
 }
 
 var okBody = []byte("{\"status\":\"ok\"}\n")
 
+// readyBody is okBody with the identity's set fields added, in the
+// same hand-built form the other bodies use.
+func readyBody(id Identity) []byte {
+	buf := []byte(`{"status":"ok"`)
+	if id.BuildID != "" {
+		buf = append(buf, `,"build_id":`...)
+		buf = appendJSONString(buf, id.BuildID)
+		buf = append(buf, `,"table_version":`...)
+		buf = strconv.AppendInt(buf, int64(id.TableVersion), 10)
+	}
+	if id.Shard != "" {
+		buf = append(buf, `,"shard":`...)
+		buf = appendJSONString(buf, id.Shard)
+	}
+	if len(id.Ranges) > 0 {
+		buf = append(buf, `,"ranges":[`...)
+		for i, r := range id.Ranges {
+			if i > 0 {
+				buf = append(buf, ',')
+			}
+			buf = append(buf, `{"lo":`...)
+			buf = appendJSONString(buf, r.Lo)
+			buf = append(buf, `,"hi":`...)
+			buf = appendJSONString(buf, r.Hi)
+			buf = append(buf, '}')
+		}
+		buf = append(buf, ']')
+	}
+	return append(buf, "}\n"...)
+}
+
 func handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeBody(w, http.StatusOK, okBody)
 }
 
-func handleReady(w http.ResponseWriter, _ *http.Request) {
-	writeBody(w, http.StatusOK, okBody)
+func (h *handler) handleReady(w http.ResponseWriter, _ *http.Request) {
+	writeBody(w, http.StatusOK, h.readyBody)
 }
 
 // GET /v1/suggest?q=<term>&k=<count>.
 func (h *handler) handleSuggest(w http.ResponseWriter, r *http.Request) {
-	// Requests are logged one line each at Debug, so the level of
-	// logger decides whether serving costs a write per keystroke.
 	if h.logger.Enabled(r.Context(), slog.LevelDebug) {
 		start := time.Now()
 		defer func() {
@@ -98,5 +153,10 @@ func (h *handler) handleSuggest(w http.ResponseWriter, r *http.Request) {
 		k = min(suggest.MaxK, parsed)
 	}
 
-	writeSuggest(w, suggestResponse{Prefix: prefix, Results: h.s.TopK(prefix, k)})
+	if h.id.BuildID != "" {
+		header := w.Header()
+		header.Set(HeaderBuildID, h.id.BuildID)
+		header.Set(HeaderTableVersion, strconv.Itoa(h.id.TableVersion))
+	}
+	writeSuggest(w, suggestResponse{Prefix: prefix, Results: h.s.TopK(r.Context(), prefix, k)})
 }

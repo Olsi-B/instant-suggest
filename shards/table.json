@@ -1,0 +1,12 @@
+{
+  "table_version": 2,
+  "ranges": [
+    { "lo": "",   "hi": "cl", "shard": "s0" },
+    { "lo": "cl", "hi": "g",  "shard": "s1" },
+    { "lo": "g",  "hi": "me", "shard": "s2" },
+    { "lo": "me", "hi": "ps", "shard": "s3" },
+    { "lo": "ps", "hi": "t",  "shard": "s4" },
+    { "lo": "t",  "hi": "",  "shard": "s5" },
+    { "lo": "", "hi": "",    "shard": "s0" }
+  ]
+}

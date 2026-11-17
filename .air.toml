@@ -3,7 +3,7 @@ tmp_dir = "tmp"
 
 [build]
 cmd = "go build -buildvcs=false -o ./tmp/instant-suggest ./cmd/instant-suggest"
-entrypoint = ["./tmp/instant-suggest", "-addr", ":8080", "-log-level", "debug"]
+entrypoint = ["./tmp/instant-suggest", "-addr", ":8080", "-debug-addr", ":6060", "-log-level", "debug"]
 include_ext = ["go"]
 exclude_dir = ["tmp", "docs", ".idea"]
 delay = 200
