@@ -17,3 +17,13 @@ docs/
 # VCS metadata: not needed in the image, and go build would try to stamp
 # the binary from it (see -buildvcs in .air.toml).
 .git/
+
+# Output of a host-side `shard-corpus -out shards`: the images split the
+# corpora themselves in the Containerfile's split stage, and this copy
+# is another ~500 MB of context. Only shards/table.json is read.
+shards/**
+!shards/table.json
+
+# build-popularity output: rollups and built corpora, ~1 GB on a full
+# import. The image reads _data only.
+_build/

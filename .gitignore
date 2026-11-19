@@ -2,6 +2,10 @@
 # Dockerfile builds its own copy inside the image.
 /instant-suggest
 /gen-popularity
+/shard-corpus
+/instant-router
+/build-popularity
+/debug
 
 # air live-reload: tmp_dir in .air.toml. In the dev container this path
 # is a named volume, but a host-side `air` run writes here.
@@ -17,13 +21,20 @@ cover.out
 # default -data path exists on a fresh checkout.
 /_data/*.jsonl
 
+# Output of cmd/build-popularity: daily rollups and built corpora, each
+# a few hundred MB, reproducible from _data with `build-popularity import`.
+/_build/
+
+# Split output of cmd/shard-corpus: one copy of the corpora per build.
+# shards/table.json, the boundary table it is cut with, is kept.
+/shards/*/
+/shards/manifest.json
+/shards/short-prefix.json
+
 # Editor, IDE, and local tooling state.
 .idea/
 .vscode/
 .DS_Store
 .claude/
-
-.env
-
-# Local compose overrides (CPUS, ...). Copy from .env.example.
+.run/
 .env

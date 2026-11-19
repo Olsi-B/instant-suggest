@@ -20,6 +20,10 @@ type Header struct {
 	Version     int    `json:"version"`
 	K           int    `json:"k"`
 	GeneratedAt string `json:"generated_at"`
+	// DecayPerDay is the factor each day of age multiplied a day's
+	// activity by when the scores were computed. Zero means the file
+	// does not say.
+	DecayPerDay float64 `json:"decay_per_day,omitempty"`
 }
 
 // ext is the file extension a popularity file is recognised by when a

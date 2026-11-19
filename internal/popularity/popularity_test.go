@@ -170,6 +170,16 @@ func TestReadHeader(t *testing.T) {
 				GeneratedAt: "2026-08-07T00:00:00Z",
 			},
 		},
+		"decay factor is read when recorded": {
+			lines: []string{`{"format":"popularity","version":1,"k":10,"generated_at":"2026-08-07T00:00:00Z","decay_per_day":0.5}`},
+			want: Header{
+				Format:      "popularity",
+				Version:     1,
+				K:           10,
+				GeneratedAt: "2026-08-07T00:00:00Z",
+				DecayPerDay: 0.5,
+			},
+		},
 		"leading blank lines are skipped": {
 			lines: []string{"", headerLine},
 			want: Header{

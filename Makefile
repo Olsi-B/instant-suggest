@@ -43,4 +43,4 @@ build:
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags="-s -w" -o ./ ./cmd/...
 
 clean:
-	rm -f cover.out instant-suggest gen-popularity
+	rm -f cover.out instant-suggest shard-corpus instant-router build-popularity
