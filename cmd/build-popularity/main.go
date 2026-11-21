@@ -2,9 +2,20 @@
 // rollups of search and click activity into the popularity corpus the
 // index is ranked by. Nothing here is on the serving path.
 //
-// It has three subcommands. import derives rollups from the per-day
-// counts the generated corpora in _data carry, which is how the build
-// is exercised before real activity exists:
+// It has four subcommands. rollup aggregates one UTC day of raw search
+// and click events into that day's rollup, replacing any rollup the day
+// already has:
+//
+//	build-popularity rollup -events events/2026-11-16 -day 2026-11-16 -out _build/rollups
+//
+// Events are bucketed by the hour their writer saw, so a few from just
+// before midnight can sit in the next day's first hour. Passing that
+// hour too (-events events/2026-11-17/00) counts them; events outside
+// -day are skipped either way.
+//
+// import derives rollups from the per-day counts the generated corpora
+// in _data carry, which is how the build is exercised before real
+// activity exists:
 //
 //	build-popularity import -data _data -out _build/rollups
 //
@@ -38,12 +49,15 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
 
+	"instant-suggest/internal/event"
 	"instant-suggest/internal/popularity"
 	"instant-suggest/internal/rank"
 	"instant-suggest/internal/release"
@@ -67,6 +81,7 @@ func (p *pathList) Set(v string) error {
 const usage = `usage: build-popularity <command> [flags]
 
 commands:
+  rollup   aggregate one day of raw search and click events into its rollup
   import   derive daily rollups from the "days" counts in popularity corpora
   build    score rollups into a popularity corpus
   publish  check a built corpus against the published one and publish it if it passes
@@ -89,6 +104,8 @@ func main() {
 
 	var code int
 	switch os.Args[1] {
+	case "rollup":
+		code = runRollup(ctx, logger, os.Args[2:])
 	case "import":
 		code = runImport(ctx, logger, os.Args[2:])
 	case "build":
@@ -96,7 +113,10 @@ func main() {
 	case "publish":
 		code = runPublish(ctx, logger, os.Args[2:])
 	case "-h", "-help", "--help", "help":
-		fmt.Fprint(os.Stdout, usage)
+		if _, err := fmt.Fprint(os.Stdout, usage); err != nil {
+			fmt.Fprintf(os.Stderr, "write usage: %v\n", err)
+			code = 1
+		}
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command %q\n\n%s", os.Args[1], usage)
 		code = 2
@@ -137,6 +157,103 @@ func expand(paths []string) ([]string, error) {
 		files = append(files, found...)
 	}
 	return files, nil
+}
+
+func runRollup(ctx context.Context, logger *slog.Logger, args []string) int {
+	fs := flag.NewFlagSet("rollup", flag.ContinueOnError)
+	var events pathList
+	fs.Var(&events, "events", "event file, or a directory searched at any depth for .jsonl files; repeat for several (required)")
+	dayFlag := fs.String("day", "", "UTC day to roll up, YYYY-MM-DD (required)")
+	out := fs.String("out", "", "directory to write <day>.jsonl into (required)")
+	partitions := fs.Int("partitions", rollup.DefaultPartitions, "spill files the events are hashed into; more of them means less memory per partition")
+	workers := fs.Int("workers", 0, "partitions aggregated at once (default GOMAXPROCS, capped at -partitions)")
+	spillDir := fs.String("spill-dir", "", "existing directory to spill under (default -out)")
+	if code := parseFlags(fs, args); code >= 0 {
+		return code
+	}
+	if len(events) == 0 || *dayFlag == "" || *out == "" {
+		logger.Error("-events, -day and -out are required")
+		return 2
+	}
+	day, err := time.Parse(time.DateOnly, *dayFlag)
+	if err != nil {
+		logger.Error("parsing -day", slog.String("day", *dayFlag), slog.Any("error", err))
+		return 2
+	}
+
+	opts := rollup.EventOptions{
+		Day:        day,
+		Partitions: *partitions,
+		Workers:    *workers,
+		SpillDir:   *spillDir,
+	}
+	// Checked before any work, so a misconfigured run is a usage error a
+	// scheduler will not retry.
+	if err := opts.Validate(); err != nil {
+		logger.Error("invalid -partitions or -workers", slog.Any("error", err))
+		return 2
+	}
+
+	var files []string
+	for _, path := range events {
+		found, err := event.Files(path)
+		if err != nil {
+			logger.Error("finding event files", slog.Any("error", err))
+			return 1
+		}
+		files = append(files, found...)
+	}
+
+	start := time.Now()
+	stats, err := rollup.FromEvents(ctx, files, *out, opts)
+	attrs := []any{
+		slog.String("day", *dayFlag),
+		slog.Int("files", stats.Files),
+		slog.Int("workers", stats.Workers),
+		slog.Int64("events", stats.Events),
+		slog.Int64("other_day", stats.OtherDay),
+	}
+	var invalid int64
+	if len(stats.Invalid) > 0 {
+		reasons := make([]any, 0, len(stats.Invalid))
+		for _, reason := range slices.Sorted(maps.Keys(stats.Invalid)) {
+			invalid += stats.Invalid[reason]
+			reasons = append(reasons, slog.Group(string(reason),
+				slog.Int64("count", stats.Invalid[reason]),
+				slog.String("first", stats.FirstInvalid[reason]),
+			))
+		}
+		attrs = append(attrs, slog.Group("invalid", reasons...))
+	}
+	// Leftover spill files cost disk, not correctness, whichever way the
+	// rollup went.
+	if stats.CleanupErr != nil {
+		logger.Warn("spill directory not removed; it is safe to delete", slog.Any("error", stats.CleanupErr))
+	}
+	if errors.Is(err, rollup.ErrUnsynced) {
+		attrs = append(attrs, slog.String("path", stats.Path), slog.Any("error", err))
+		logger.Error("rollup replaced but may not survive a crash; rerun to be sure", attrs...)
+		return 1
+	}
+	if err != nil {
+		attrs = append(attrs, slog.Any("error", err))
+		logger.Error("rolling up events; any rollup the day had is unchanged", attrs...)
+		return 1
+	}
+
+	attrs = append(attrs,
+		slog.String("path", stats.Path),
+		slog.Int("rows", stats.Rows),
+		slog.String("elapsed", time.Since(start).String()),
+	)
+	// Rejected lines are skipped rather than fatal, so they are the one
+	// sign of a writer emitting a bad format.
+	if invalid > 0 {
+		logger.Warn("rolled up events, skipping invalid lines", attrs...)
+	} else {
+		logger.Info("rolled up events", attrs...)
+	}
+	return 0
 }
 
 func runImport(ctx context.Context, logger *slog.Logger, args []string) int {

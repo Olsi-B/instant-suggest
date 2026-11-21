@@ -3,9 +3,11 @@ package rollup
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 )
@@ -296,10 +298,80 @@ func TestWriteRejectsInvalidRows(t *testing.T) {
 			if want := []Row{{Query: "kept", Searches: 1}}; !slices.Equal(got, want) {
 				t.Errorf("Rows(%q) after a failed Write = %+v, want the original %+v", path, got, want)
 			}
-			if _, err := os.Stat(path + ".tmp"); !errors.Is(err, os.ErrNotExist) {
-				t.Errorf("Stat(%q) error = %v, want the temp file removed", path+".tmp", err)
+			dir := filepath.Dir(path)
+			if names := entries(t, dir); !slices.Equal(names, []string{filepath.Base(path)}) {
+				t.Errorf("failed Write left %q in %s, want only the original rollup", names, dir)
 			}
 		})
+	}
+}
+
+func TestWriteConcurrent(t *testing.T) {
+	t.Parallel()
+
+	// Writes of the same rollup that overlap, as a scheduled run and a
+	// rerun would, must each leave a whole rollup: whichever renames last
+	// is what is there, never a mix of the two.
+	const writers, rows = 4, 20_000
+	sets := make([][]Row, writers)
+	for w := range sets {
+		for i := range rows {
+			sets[w] = append(sets[w], Row{Query: fmt.Sprintf("q%06d", i), Searches: int64(w + 1)})
+		}
+	}
+
+	path := filepath.Join(t.TempDir(), "2026-08-07.jsonl")
+	start := make(chan struct{})
+	errs := make([]error, writers)
+	var wg sync.WaitGroup
+	for w := range writers {
+		wg.Go(func() {
+			<-start
+			_, errs[w] = Write(t.Context(), path, day0807, slices.Values(sets[w]))
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	for w, err := range errs {
+		if err != nil {
+			t.Errorf("concurrent Write %d of %q error = %v, want none", w, path, err)
+		}
+	}
+	got, err := drain(path)
+	if err != nil {
+		t.Fatalf("Rows(%q) after concurrent writes error = %v, want none", path, err)
+	}
+	if !slices.ContainsFunc(sets, func(set []Row) bool { return slices.Equal(got, set) }) {
+		t.Errorf("Rows(%q) after concurrent writes is %d rows matching none of the %d written", path, len(got), writers)
+	}
+	if names := entries(t, filepath.Dir(path)); !slices.Equal(names, []string{filepath.Base(path)}) {
+		t.Errorf("concurrent Writes left %q, want only the rollup", names)
+	}
+}
+
+func TestWriteSourceFailure(t *testing.T) {
+	t.Parallel()
+
+	wantErr := errors.New("run unreadable")
+	rows := func(yield func(Row, error) bool) {
+		if yield(Row{Query: "car", Searches: 1}, nil) {
+			yield(Row{}, wantErr)
+		}
+	}
+
+	// A rollup already at path must survive a source that breaks
+	// partway: renaming the rows read so far over it would lose a day.
+	path := writeLines(t, headerLine, `{"q":"kept","searches":1}`)
+	if _, err := write(t.Context(), path, day0807, rows); !errors.Is(err, wantErr) {
+		t.Fatalf("write with a failing source error = %v, want %v", err, wantErr)
+	}
+	got, err := drain(path)
+	if err != nil {
+		t.Fatalf("Rows(%q) after a failed write error = %v, want none", path, err)
+	}
+	if want := []Row{{Query: "kept", Searches: 1}}; !slices.Equal(got, want) {
+		t.Errorf("Rows(%q) after a failed write = %+v, want the original %+v", path, got, want)
 	}
 }
 

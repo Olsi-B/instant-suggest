@@ -269,7 +269,10 @@ func TestTableAssertStopsWhenConsumerStops(t *testing.T) {
 			}
 		}
 	}
-	for range letters.Assert("am", seq) {
+	for _, err := range letters.Assert("am", seq) {
+		if err != nil {
+			t.Fatalf("letters.Assert(%q) first entry error = %v, want nil", "am", err)
+		}
 		break
 	}
 	if yielded != 1 {

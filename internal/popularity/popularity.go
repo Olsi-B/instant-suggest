@@ -9,8 +9,9 @@ import (
 	"io"
 	"iter"
 	"os"
-	"path/filepath"
 	"strings"
+
+	"instant-suggest/internal/jsonlfile"
 )
 
 // Header is the first line of a popularity file, metadata about
@@ -25,10 +26,6 @@ type Header struct {
 	// does not say.
 	DecayPerDay float64 `json:"decay_per_day,omitempty"`
 }
-
-// ext is the file extension a popularity file is recognised by when a
-// directory is scanned for them.
-const ext = ".jsonl"
 
 // Entry is one query string and its precomputed popularity score.
 // Fields on the line that Entry does not model are ignored, so a
@@ -159,40 +156,16 @@ func Lines(path string) iter.Seq2[string, error] {
 }
 
 // Files returns the popularity files named by path: path itself when it
-// names a regular file, or every .jsonl file directly inside it when it
-// names a directory. Directory entries come back in lexical order, and
-// subdirectories are neither descended into nor returned.
+// names a file, or every .jsonl file directly inside it when it names a
+// directory, as jsonlfile.In finds them. Directory entries come back in
+// lexical order, and subdirectories are neither descended into nor
+// returned.
 //
 // A directory holding no .jsonl file is an error rather than an empty
 // result: an index built from nothing answers every request with no
 // suggestions, which is a misconfiguration worth failing on.
 func Files(path string) ([]string, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil, err
-	}
-	if !info.IsDir() {
-		return []string{path}, nil
-	}
-
-	// ReadDir sorts by filename, so the order files are indexed in is
-	// the same on every run.
-	dirEntries, err := os.ReadDir(path)
-	if err != nil {
-		return nil, err
-	}
-
-	var found []string
-	for _, dirEntry := range dirEntries {
-		if dirEntry.IsDir() || filepath.Ext(dirEntry.Name()) != ext {
-			continue
-		}
-		found = append(found, filepath.Join(path, dirEntry.Name()))
-	}
-	if len(found) == 0 {
-		return nil, fmt.Errorf("%s: directory holds no %s file", path, ext)
-	}
-	return found, nil
+	return jsonlfile.In(path)
 }
 
 // AllFiles returns an iterator over the entries of several JSONL

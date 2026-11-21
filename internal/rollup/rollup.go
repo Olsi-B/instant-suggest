@@ -21,8 +21,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"iter"
 	"os"
+	"path/filepath"
 	"time"
 
 	"instant-suggest/internal/suggest"
@@ -36,11 +38,22 @@ const (
 	// file, so a rollup of millions of short rows is not a write each.
 	writeBuffer = 1 << 20
 
+	// rollupMode is what a written rollup is readable with. CreateTemp
+	// makes files owner-only, which would hide a rollup from a build
+	// running as another user.
+	rollupMode = 0o644
+
 	// cancelEvery is how many rows pass between checks for
 	// cancellation: often enough to stop promptly, rare enough not to
 	// show up next to the work.
 	cancelEvery = 4096
 )
+
+// ErrUnsynced is returned by Write and FromEvents when the rollup was
+// renamed into place but the directory holding it could not be synced,
+// so the new rollup is what readers see now but may not survive a crash.
+// Writing it again is safe.
+var ErrUnsynced = errors.New("rollup replaced but its directory not synced")
 
 var (
 	errNoHeader      = errors.New("no rollup header")
@@ -219,21 +232,50 @@ func Rows(path string) iter.Seq2[Row, error] {
 //
 // rows must satisfy what Rows checks: normalized, strictly ascending
 // queries and no negative count. The first row that does not fails the
-// write. The file is written beside path and renamed over it, so a
-// write that fails or is cancelled leaves whatever was at path before.
-func Write(ctx context.Context, path string, day time.Time, rows iter.Seq[Row]) (n int, err error) {
-	tmp := path + ".tmp"
+// write. The file is written beside path under a name of its own,
+// synced, and renamed over it, so a write that fails or is cancelled
+// leaves whatever was at path before, and concurrent writes of the same
+// path each leave a whole rollup, the last rename winning. Every error
+// but ErrUnsynced means path is unchanged.
+func Write(ctx context.Context, path string, day time.Time, rows iter.Seq[Row]) (int, error) {
+	return write(ctx, path, day, func(yield func(Row, error) bool) {
+		for row := range rows {
+			if !yield(row, nil) {
+				return
+			}
+		}
+	})
+}
+
+// write is Write over rows that can fail as they are produced: the
+// first error rows yields fails the write like an invalid row does, so
+// a source that breaks partway never replaces the rollup at path.
+func write(ctx context.Context, path string, day time.Time, rows iter.Seq2[Row, error]) (n int, err error) {
+	dir := filepath.Dir(path)
+	// A fixed temp name would let two writes of the same day share one
+	// file, interleave their rows and rename the mix into place. The
+	// leading dot and the extension keep it out of a listing of rollups.
+	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return 0, err
+	}
+	tmp := f.Name()
 	// Removing the temp file is what keeps a failed write from leaving
 	// a partial rollup behind. After a successful rename nothing is at
 	// this name, so not-exist is the expected answer; a real failure to
 	// remove it is reported, but never in place of what went wrong.
 	defer func() {
-		if rmErr := os.Remove(tmp); rmErr != nil && !os.IsNotExist(rmErr) && err == nil {
+		if rmErr := os.Remove(tmp); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) && err == nil {
 			err = rmErr
 		}
 	}()
 
-	n, err = writeFile(ctx, tmp, day, rows)
+	n, err = writeFile(ctx, f, day, rows)
+	// A dropped Close on a writer is a lost write, so its error is
+	// reported unless something earlier already failed.
+	if closeErr := f.Close(); closeErr != nil && err == nil {
+		err = closeErr
+	}
 	if err != nil {
 		return n, fmt.Errorf("write rollup %s: %w", path, err)
 	}
@@ -242,22 +284,20 @@ func Write(ctx context.Context, path string, day time.Time, rows iter.Seq[Row]) 
 	if err := os.Rename(tmp, path); err != nil {
 		return n, err
 	}
+	// The old rollup is gone once the rename is on disk, so the new one
+	// must be too: the file was synced above, and this makes the rename
+	// itself survive a crash.
+	if err := syncDir(dir); err != nil {
+		return n, fmt.Errorf("%w: %s: %w", ErrUnsynced, path, err)
+	}
 	return n, nil
 }
 
-// writeFile writes a whole rollup to path.
-func writeFile(ctx context.Context, path string, day time.Time, rows iter.Seq[Row]) (n int, err error) {
-	f, err := os.Create(path)
-	if err != nil {
+// writeFile writes a whole rollup to f and syncs it to disk.
+func writeFile(ctx context.Context, f *os.File, day time.Time, rows iter.Seq2[Row, error]) (n int, err error) {
+	if err := f.Chmod(rollupMode); err != nil {
 		return 0, err
 	}
-	// A dropped Close on a writer is a lost write, so its error is
-	// reported unless something earlier already failed.
-	defer func() {
-		if closeErr := f.Close(); closeErr != nil && err == nil {
-			err = closeErr
-		}
-	}()
 
 	buf := bufio.NewWriterSize(f, writeBuffer)
 	enc := json.NewEncoder(buf)
@@ -267,7 +307,10 @@ func writeFile(ctx context.Context, path string, day time.Time, rows iter.Seq[Ro
 	}
 
 	var v validator
-	for row := range rows {
+	for row, err := range rows {
+		if err != nil {
+			return n, err
+		}
 		if n%cancelEvery == 0 {
 			if err := ctx.Err(); err != nil {
 				return n, err
@@ -284,5 +327,25 @@ func writeFile(ctx context.Context, path string, day time.Time, rows iter.Seq[Ro
 	if err := ctx.Err(); err != nil {
 		return n, err
 	}
-	return n, buf.Flush()
+	if err := buf.Flush(); err != nil {
+		return n, err
+	}
+	// The rename that follows replaces the old rollup, and a rename can
+	// reach the disk before the data it names does.
+	return n, f.Sync()
+}
+
+// syncDir flushes dir's entries to disk, which is what makes a rename
+// into it survive a crash; syncing the renamed file does not.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	if err := d.Sync(); err != nil {
+		// The sync error is the one to report; d was opened read-only.
+		_ = d.Close()
+		return fmt.Errorf("sync %s: %w", dir, err)
+	}
+	return d.Close()
 }

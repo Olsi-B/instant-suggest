@@ -136,7 +136,10 @@ func TestAllStopEarly(t *testing.T) {
 	)
 
 	var seen int
-	for range All(path) {
+	for _, err := range All(path) {
+		if err != nil {
+			t.Fatalf("All(%q) first entry error = %v, want nil", path, err)
+		}
 		seen++
 		break
 	}
@@ -401,7 +404,10 @@ func TestAllFilesStopEarly(t *testing.T) {
 	second := writeFile(t, headerLine, `{"q":"cow","score":1}`)
 
 	var seen []Entry
-	for entry := range AllFiles(first, second) {
+	for entry, err := range AllFiles(first, second) {
+		if err != nil {
+			t.Fatalf("AllFiles(%q, %q) first entry error = %v, want nil", first, second, err)
+		}
 		seen = append(seen, entry)
 		break
 	}
