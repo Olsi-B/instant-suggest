@@ -191,13 +191,6 @@ func TestBuildOptions(t *testing.T) {
 			},
 			wantAsOf: date(7),
 		},
-		"as-of past every rollup ages them all": {
-			opts:     Options{AsOf: date(8), DecayPerDay: 0.5},
-			want:     []corpusLine{{Query: "car", Score: 8*0.5 + 4*0.25 + 2*0.125, Days: map[string]float64{"2026-08-05": 2, "2026-08-06": 4, "2026-08-07": 8}}},
-			wantAsOf: date(8),
-			// "cat" has only clicks.
-			wantDropped: 1,
-		},
 	}
 
 	for name, tc := range tests {
@@ -312,6 +305,32 @@ func TestBuildErrors(t *testing.T) {
 			},
 			wantErr: errDuplicateDay,
 		},
+		"as-of after the newest rollup": {
+			// The 8th's rollup has not arrived: building anyway would
+			// rank as the 7th did, under the 8th's date.
+			opts: func(dir string) Options {
+				return Options{
+					Rollups: []string{
+						writeRollup(t, dir, date(6), rollup.Row{Query: "car", Searches: 1}),
+						writeRollup(t, dir, date(7), rollup.Row{Query: "car", Searches: 1}),
+					},
+					AsOf: date(8),
+				}
+			},
+			wantErr: errNoAsOfRollup,
+		},
+		"as-of between rollups": {
+			opts: func(dir string) Options {
+				return Options{
+					Rollups: []string{
+						writeRollup(t, dir, date(5), rollup.Row{Query: "car", Searches: 1}),
+						writeRollup(t, dir, date(7), rollup.Row{Query: "car", Searches: 1}),
+					},
+					AsOf: date(6),
+				}
+			},
+			wantErr: errNoAsOfRollup,
+		},
 		"every rollup outside the window": {
 			opts: func(dir string) Options {
 				return Options{
@@ -319,7 +338,7 @@ func TestBuildErrors(t *testing.T) {
 					AsOf:    date(20),
 				}
 			},
-			wantErr: errEmptyWindow,
+			wantErr: errNoAsOfRollup,
 		},
 		"every rollup after as-of": {
 			opts: func(dir string) Options {
@@ -328,7 +347,7 @@ func TestBuildErrors(t *testing.T) {
 					AsOf:    date(6),
 				}
 			},
-			wantErr: errEmptyWindow,
+			wantErr: errNoAsOfRollup,
 		},
 	}
 

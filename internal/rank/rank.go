@@ -53,7 +53,7 @@ const (
 
 var (
 	errDuplicateDay = errors.New("two rollups for the same day")
-	errEmptyWindow  = errors.New("no rollup inside the window")
+	errNoAsOfRollup = errors.New("no rollup for the as-of day")
 )
 
 // Options configures Build. Rollups is required; every other field has
@@ -70,6 +70,12 @@ type Options struct {
 	// calendar date, in its own location, is used. The zero value means
 	// the newest day among Rollups, so the same inputs always build
 	// the same corpus.
+	//
+	// One of Rollups must be for AsOf. A day's rollup that never
+	// arrived would otherwise build a corpus that only ages the days
+	// before it, which ranks like the previous day's build and passes
+	// any comparison with it; a scheduled build passes the day it
+	// expects so that a missing rollup fails here instead.
 	AsOf time.Time
 
 	// Window is how many days, ending with AsOf, contribute. Zero means
@@ -228,6 +234,11 @@ func plan(opts Options) ([]source, Result, error) {
 		asOf = time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
 	}
 
+	if _, ok := byDay[asOf.Format(time.DateOnly)]; !ok {
+		return nil, Result{}, fmt.Errorf("%w: %s, the newest of %d rollups is %s", errNoAsOfRollup,
+			asOf.Format(time.DateOnly), len(all), all[len(all)-1].day.Format(time.DateOnly))
+	}
+
 	result := Result{AsOf: asOf}
 	var sources []source
 	for _, r := range all {
@@ -246,10 +257,8 @@ func plan(opts Options) ([]source, Result, error) {
 		})
 		result.Days = append(result.Days, r.day)
 	}
-	if len(sources) == 0 {
-		return nil, Result{}, fmt.Errorf("%w: none of %d rollups is within %d days up to %s",
-			errEmptyWindow, len(all), opts.Window, asOf.Format(time.DateOnly))
-	}
+	// Never empty: the as-of day's rollup has age zero, inside any
+	// window.
 	return sources, result, nil
 }
 

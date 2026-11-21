@@ -1,8 +1,7 @@
-# Prebuilt host binaries (`make build`) and air output — the image builds
-# its own inside the build stage.
+# Prebuilt host binaries (`make build`) — the image builds its own
+# inside the build stage.
 instant-suggest
 gen-popularity
-tmp/
 
 # Local compose settings; the image is configured by CMD, not .env.
 .env
@@ -15,7 +14,7 @@ tmp/
 docs/
 
 # VCS metadata: not needed in the image, and go build would try to stamp
-# the binary from it (see -buildvcs in .air.toml).
+# the binary from it.
 .git/
 
 # Output of a host-side `shard-corpus -out shards`: the images split the
@@ -24,6 +23,15 @@ docs/
 shards/**
 !shards/table.json
 
-# build-popularity output: rollups and built corpora, ~1 GB on a full
-# import. The image reads _data only.
-_build/
+# The images serve the published build, not the generated corpora,
+# which are ~500 MB of context nothing in the build reads.
+_data/
+
+# build-popularity output. Only the published builds are read, by the
+# Containerfile's corpus stage; the rollups and the unpublished corpus
+# are ~1 GB it never reads. The dotfiles in builds/ are publish's lock
+# and temp copies, which are never part of a build.
+_build/**
+!_build/builds/
+!_build/builds/**
+_build/builds/.*

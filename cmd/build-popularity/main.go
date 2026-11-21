@@ -2,7 +2,7 @@
 // rollups of search and click activity into the popularity corpus the
 // index is ranked by. Nothing here is on the serving path.
 //
-// It has two subcommands. import derives rollups from the per-day
+// It has three subcommands. import derives rollups from the per-day
 // counts the generated corpora in _data carry, which is how the build
 // is exercised before real activity exists:
 //
@@ -13,8 +13,23 @@
 //
 //	build-popularity build -rollups _build/rollups -out _build/popularity.jsonl
 //
+// A scheduled build should pass the day it expects with -as-of: the
+// build then fails if that day's rollup is missing, rather than quietly
+// building from the days before it.
+//
 // The output is a corpus like any other: instant-suggest serves it with
 // -data, and shard-corpus splits it with -data.
+//
+// publish is the gate in front of serving. It validates a built corpus,
+// compares it with the build currently published in a builds directory,
+// and only if it passes makes it the published one; a rejected build
+// leaves the previous one published and exits non-zero. After a
+// successful publish it deletes all but the -keep newest builds,
+// always sparing the published one:
+//
+//	build-popularity publish -corpus _build/popularity.jsonl -builds _build/builds
+//
+// The images are built from the corpus LATEST names (see Containerfile).
 package main
 
 import (
@@ -31,6 +46,7 @@ import (
 
 	"instant-suggest/internal/popularity"
 	"instant-suggest/internal/rank"
+	"instant-suggest/internal/release"
 	"instant-suggest/internal/rollup"
 )
 
@@ -53,6 +69,7 @@ const usage = `usage: build-popularity <command> [flags]
 commands:
   import   derive daily rollups from the "days" counts in popularity corpora
   build    score rollups into a popularity corpus
+  publish  check a built corpus against the published one and publish it if it passes
 
 Run build-popularity <command> -h for a command's flags.
 `
@@ -65,7 +82,7 @@ func main() {
 		os.Exit(2)
 	}
 
-	// Both commands write by temp file and rename, so Ctrl-C should
+	// Every command writes by temp file and rename, so Ctrl-C should
 	// reach them rather than kill the process: the temp file is removed
 	// on the way out and the previous output stays in place.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -76,6 +93,8 @@ func main() {
 		code = runImport(ctx, logger, os.Args[2:])
 	case "build":
 		code = runBuild(ctx, logger, os.Args[2:])
+	case "publish":
+		code = runPublish(ctx, logger, os.Args[2:])
 	case "-h", "-help", "--help", "help":
 		fmt.Fprint(os.Stdout, usage)
 	default:
@@ -173,7 +192,7 @@ func runBuild(ctx context.Context, logger *slog.Logger, args []string) int {
 	var rollups pathList
 	fs.Var(&rollups, "rollups", "rollup file, or a directory of them, to score from; repeat for several (required)")
 	out := fs.String("out", "", "popularity corpus to write (required)")
-	asOf := fs.String("as-of", "", "day to score for, YYYY-MM-DD (default the newest rollup's day)")
+	asOf := fs.String("as-of", "", "day to score for, YYYY-MM-DD; its rollup must be among -rollups (default the newest rollup's day)")
 	window := fs.Int("window", rank.DefaultWindow, "days, ending with -as-of, that contribute")
 	decay := fs.Float64("decay", rank.DefaultDecayPerDay, "factor a day's activity is multiplied by per day of age, in (0, 1]")
 	clickWeight := fs.Float64("click-weight", 0, "what one click counts for relative to one search")
@@ -227,4 +246,86 @@ func runBuild(ctx context.Context, logger *slog.Logger, args []string) int {
 		slog.String("elapsed", time.Since(start).String()),
 	)
 	return 0
+}
+
+// defaultKeep is publish's default -keep: the published build and two
+// to roll back to. Each build is a whole corpus, and the image build
+// sends every kept one as context, so keeping more costs on both.
+const defaultKeep = 3
+
+func runPublish(ctx context.Context, logger *slog.Logger, args []string) int {
+	fs := flag.NewFlagSet("publish", flag.ContinueOnError)
+	corpus := fs.String("corpus", "", "built popularity corpus to publish (required)")
+	builds := fs.String("builds", "", "directory of published builds and their LATEST pointer (required)")
+	maxCountChange := fs.Float64("max-count-change", release.DefaultMaxCountChange, "largest relative change in entry count allowed; 0 allows none")
+	keep := fs.Int("keep", defaultKeep, "builds to keep after a successful publish, the published one included; 0 keeps every build")
+	if code := parseFlags(fs, args); code >= 0 {
+		return code
+	}
+	if *corpus == "" || *builds == "" {
+		logger.Error("-corpus and -builds are required")
+		return 2
+	}
+	if *keep < 0 {
+		logger.Error("-keep is negative", slog.Int("keep", *keep))
+		return 2
+	}
+
+	start := time.Now()
+	report, err := release.Publish(ctx, *corpus, *builds, release.Thresholds{MaxCountChange: *maxCountChange})
+	if errors.Is(err, release.ErrLocked) {
+		logger.Error("another publish is running against -builds; nothing was changed",
+			slog.String("builds", *builds), slog.String("corpus", *corpus), slog.Any("error", err))
+		return 1
+	}
+	if err != nil && !errors.Is(err, release.ErrRejected) {
+		logger.Error("publishing build", slog.String("corpus", *corpus), slog.Any("error", err))
+		return 1
+	}
+	attrs := reportAttrs(report)
+	attrs = append(attrs, slog.String("corpus", *corpus), slog.String("elapsed", time.Since(start).String()))
+	if err != nil {
+		failures := make([]any, 0, len(report.Failures))
+		for _, f := range report.Failures {
+			failures = append(failures, slog.String(string(f.Check), f.Detail))
+		}
+		// err is ErrRejected, possibly joined with a failure to remove
+		// the rejected copy, which only shows up here.
+		attrs = append(attrs, slog.Group("failures", failures...), slog.Any("error", err))
+		logger.Error("build rejected; the published build is unchanged", attrs...)
+		return 1
+	}
+
+	// Pruning runs only once the build is published, so a rejected or
+	// failed publish never costs a rollback target. Its outcome goes on
+	// the same log line, which stays the one record of the run.
+	if *keep > 0 {
+		removed, err := release.Prune(ctx, *builds, *keep)
+		attrs = append(attrs, slog.Any("pruned", removed))
+		if err != nil {
+			attrs = append(attrs, slog.Any("error", err))
+			logger.Error("published build, but pruning old builds failed", attrs...)
+			return 1
+		}
+	}
+	if report.Unchanged {
+		logger.Info("build is already the published one", attrs...)
+	} else {
+		logger.Info("published build", attrs...)
+	}
+	return 0
+}
+
+// reportAttrs renders what a publish found as log attributes.
+func reportAttrs(r release.Report) []any {
+	attrs := []any{slog.String("build_id", r.BuildID), slog.Int("entries", r.Entries)}
+	if c := r.Previous; c != nil {
+		attrs = append(attrs, slog.Group("previous",
+			slog.String("build_id", c.PreviousID),
+			slog.Int("entries", c.PreviousEntries),
+			slog.Float64("count_change", c.CountChange),
+			slog.Any("vanished", c.Vanished),
+		))
+	}
+	return attrs
 }

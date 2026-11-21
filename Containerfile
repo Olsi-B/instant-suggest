@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # --- base stage --------------------------------------------------------
-# Shared by dev and build: toolchain plus downloaded modules.
+# The toolchain plus downloaded modules, for the build stage.
 FROM docker.io/library/golang:1.27 AS base
 WORKDIR /src
 
@@ -9,19 +9,36 @@ WORKDIR /src
 COPY go.mod ./
 RUN go mod download
 
-# --- dev stage ---------------------------------------------------------
-# Live-reload container: compose.dev.yaml bind-mounts the source tree in
-# here, and air rebuilds + restarts the binary on every .go change, so
-# nothing in this stage ever gets baked into an image. Pinned so a new
-# air release can't change dev behaviour without a deliberate bump.
-FROM base AS dev
-RUN go install github.com/air-verse/air@v1.67.4
-ENTRYPOINT ["air"]
+# --- corpus stage ----------------------------------------------------------
+# Picks the corpus every image serves: the build _build/builds/LATEST
+# names, which `build-popularity publish` moves only after a build has
+# passed the release gate. Run the offline build and publish before
+# `podman build` (CLAUDE.md, "The offline build"); without a LATEST
+# this stage fails rather than build an image with nothing to serve.
+#
+# Only the chosen corpus leaves this stage, so each image holds one
+# corpus however many builds are kept for rollback, but every kept build
+# is sent as context: publish's -keep is what bounds it. The builds are
+# COPYed rather than bind-mounted so that a new LATEST is a changed
+# layer, which every stage after this one rebuilds from; a mount's
+# contents are not reliably part of the cache key.
+FROM docker.io/library/golang:1.27 AS corpus
+COPY _build/builds/ /builds/
+# The id is checked before it is used as a path, as release.Latest does.
+RUN set -eu; \
+    id="$(cat /builds/LATEST)"; \
+    if ! printf '%s\n' "$id" | grep -Eqx '[0-9]{8}-[0-9a-f]{12}'; then \
+        echo "_build/builds/LATEST holds \"$id\", not a build id" >&2; \
+        exit 1; \
+    fi; \
+    mkdir -p /out/corpus; \
+    cp "/builds/$id/popularity.jsonl" /out/corpus/popularity.jsonl; \
+    printf '%s\n' "$id" >/out/BUILD_ID
 
 # --- build stage -----------------------------------------------------------
 FROM base AS build
-# Only the source: the corpora under _data/ are hundreds of megabytes the
-# compiler never reads. They enter in the split and runtime stages below.
+# Only the source: the corpus is hundreds of megabytes the compiler
+# never reads. It enters in the split and runtime stages below.
 COPY cmd/ cmd/
 COPY internal/ internal/
 
@@ -34,12 +51,14 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/ ./cmd/
 # the build rather than on the host so the shard set is configured by
 # the table alone: adding a range needs no generated files checked in
 # or kept around. The split is a ~3 s streaming pass, and the layer is
-# cached until the corpora or the table change, so the shard and router
-# images built from one context all share the same manifest.
+# cached until the published build, the table or the source change, so
+# the shard and router images built from one context all share the
+# same manifest. Its build id is the release's, so /readyz on every
+# shard names the published build it serves.
 FROM build AS split
-COPY _data/*.jsonl _data/
+COPY --from=corpus /out/ /in/
 COPY shards/table.json shards/table.json
-RUN /out/shard-corpus -data _data -table shards/table.json -out /out/shards
+RUN /out/shard-corpus -data /in/corpus -table shards/table.json -out /out/shards -build-id "$(cat /in/BUILD_ID)"
 
 # --- shard stage -----------------------------------------------------------
 # One shard of a split build (docs/DESIGN.md 10.5): the server binary,
@@ -82,10 +101,9 @@ COPY --from=build /out/instant-suggest /app/instant-suggest
 
 # Baked in rather than mounted: the server streams every .jsonl in this
 # directory into an in-memory radix tree at startup and never reads them
-# again, so the corpora have to be present in the image for the process
-# to start. The directory is copied whole so adding a corpus to _data/
-# needs no Dockerfile change.
-COPY _data/*.jsonl /app/data/
+# again, so the corpus has to be present in the image for the process
+# to start. It is the published build, picked in the corpus stage.
+COPY --from=corpus /out/corpus/ /app/data/
 
 EXPOSE 8080
 
