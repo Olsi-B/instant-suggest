@@ -1,5 +1,6 @@
 # Sharded local run: shards cut by shards/table.json at image build time,
-# router in front. Limits are sized for one podman machine,
+# router in front, and event capture beside it on ${EVENTS_PORT}, writing
+# into ./_events for `make corpus` to roll up. Limits are sized for one podman machine,
 # not production: GOMEMLIMIT ~1.15x resting size (re-measure via
 # /debug/runtime after a table change), GOGC=off on shards since their heap
 # is static, GOMAXPROCS=1 to avoid CFS throttling on a one-CPU quota, and
@@ -122,3 +123,31 @@ services:
       - "s5=http://s5:8080"
       - "-log-level"
       - "${LOG_LEVEL:-info}"
+
+  # Event capture (POST /v1/events). Not behind the router: it shares
+  # nothing with the suggest path, and needs no published build.
+  events:
+    build:
+      context: .
+      dockerfile: Containerfile
+      target: events
+    image: instant-suggest:events
+    restart: unless-stopped
+    # Measured 2026-11-23: ~8 MB resting, 13 MB peak RSS under eight
+    # clients posting 64-event batches (~1M events, none dropped). The
+    # heap is the queue plus in-flight bodies, not a corpus, so the limit
+    # is headroom for bursts rather than ~1.15x resting size.
+    environment: {
+      GOMEMLIMIT: 64MiB,
+      GOMAXPROCS: 1
+    }
+    cpus: "1"
+    ports:
+      - "${EVENTS_PORT:-8081}:8080"
+      - "6067:6060"
+    # The host's _events, so the files outlive the container and the
+    # offline build reads them where it expects to.
+    volumes: [ "./_events:/app/events" ]
+    # A fixed -name, not the container id the default would give: a
+    # recreated container must find the files its predecessor left open.
+    command: [ "-addr", ":8080", "-debug-addr", ":6060", "-dir", "/app/events", "-name", "events", "-log-level", "${LOG_LEVEL:-info}" ]

@@ -1,4 +1,5 @@
-// Package httpapi serves suggest.Suggester over HTTP.
+// Package httpapi is the HTTP edge: it serves suggest.Suggester (New)
+// and takes in search and click events (NewEvents).
 package httpapi
 
 import (
@@ -153,9 +154,15 @@ func (h *handler) handleSuggest(w http.ResponseWriter, r *http.Request) {
 // that cannot be encoded becomes a 500 instead of a truncated 200. The
 // only such value today is a non-finite score, which JSON cannot express.
 func (h *handler) writeJSON(w http.ResponseWriter, r *http.Request, status int, v any) {
+	writeJSON(h.logger, w, r, status, v)
+}
+
+// writeJSON is handler.writeJSON for any handler in the package,
+// logging an encoding failure to logger.
+func writeJSON(logger *slog.Logger, w http.ResponseWriter, r *http.Request, status int, v any) {
 	var buf bytes.Buffer
 	if err := json.NewEncoder(&buf).Encode(v); err != nil {
-		h.logger.ErrorContext(r.Context(), "encoding response",
+		logger.ErrorContext(r.Context(), "encoding response",
 			slog.String("path", r.URL.Path),
 			slog.Any("error", err),
 		)

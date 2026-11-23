@@ -409,7 +409,7 @@ func FuzzDecoder(f *testing.F) {
 				lastLine = invalid.Line
 				continue
 			}
-			if err := checkQuery(ev.Query); err != nil {
+			if err := ValidateQuery(ev.Query); err != nil {
 				t.Fatalf("Next() returned query %q: %v", ev.Query, err)
 			}
 			if ev.Type != Search && ev.Type != Click {
@@ -420,5 +420,101 @@ func FuzzDecoder(f *testing.F) {
 			}
 		}
 		t.Fatalf("Next() did not reach io.EOF within one call per line of %d bytes of input", len(data))
+	})
+}
+
+func TestAppendLine(t *testing.T) {
+	t.Parallel()
+
+	// Decoded times are in UTC, so an event in another zone round-trips
+	// to the same instant there.
+	paris := time.FixedZone("CET", 3600)
+	tests := map[string]struct {
+		in   Event
+		want Event
+	}{
+		"search": {in: searchEvent, want: searchEvent},
+		"click":  {in: clickEvent, want: clickEvent},
+		"other zone": {
+			in:   Event{Time: time.Date(2026, 11, 16, 16, 2, 11, 0, paris), Type: Search, Query: "Car Rental"},
+			want: searchEvent,
+		},
+		"characters JSON escapes": {
+			in:   Event{Time: searchEvent.Time, Type: Search, Query: `"a" <b> & \c`},
+			want: Event{Time: searchEvent.Time, Type: Search, Query: `"a" <b> & \c`},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			line, err := AppendLine([]byte("prefix\n"), tc.in)
+			if err != nil {
+				t.Fatalf("AppendLine(%+v) error = %v, want none", tc.in, err)
+			}
+			got := decodeAll(t, string(line))
+			want := []result{{line: 1, reason: ReasonSyntax}, {event: tc.want}}
+			if !slices.EqualFunc(got, want, func(a, b result) bool {
+				return a.line == b.line && a.reason == b.reason && a.event.Type == b.event.Type &&
+					a.event.Query == b.event.Query && a.event.Time.Equal(b.event.Time)
+			}) {
+				t.Errorf("decoding AppendLine(%+v) = %+v, want %+v", tc.in, got, want)
+			}
+		})
+	}
+}
+
+func TestAppendLineRejects(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]Event{
+		"unknown type":  {Time: searchEvent.Time, Type: "view", Query: "car"},
+		"blank query":   {Time: searchEvent.Time, Type: Search, Query: " "},
+		"control":       {Time: searchEvent.Time, Type: Search, Query: "car\x00"},
+		"invisible":     {Time: searchEvent.Time, Type: Search, Query: "car\u200b"},
+		"invalid UTF-8": {Time: searchEvent.Time, Type: Search, Query: "car\xff"},
+		"long query":    {Time: searchEvent.Time, Type: Search, Query: strings.Repeat("a", MaxQueryBytes+1)},
+		"year 10000":    {Time: time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC), Type: Search, Query: "car"},
+		"negative year": {Time: time.Date(-1, 1, 1, 0, 0, 0, 0, time.UTC), Type: Search, Query: "car"},
+	}
+
+	for name, in := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			b := []byte("kept")
+			got, err := AppendLine(b, in)
+			if err == nil {
+				t.Fatalf("AppendLine(%+v) error = nil, want one", in)
+			}
+			if string(got) != "kept" {
+				t.Errorf("AppendLine(%+v) returned %q, want the input %q unchanged", in, got, "kept")
+			}
+		})
+	}
+}
+
+// FuzzAppendLine checks that every event AppendLine accepts decodes
+// back to itself, so a writer can never capture a line the build
+// rejects.
+func FuzzAppendLine(f *testing.F) {
+	f.Add(searchEvent.Time.UnixNano(), string(Search), "car rental")
+	f.Add(int64(0), string(Click), `"< >"`)
+	f.Add(int64(-1), "view", "\xff")
+
+	f.Fuzz(func(t *testing.T, nanos int64, typ, query string) {
+		in := Event{Time: time.Unix(0, nanos).UTC(), Type: Type(typ), Query: query}
+		line, err := AppendLine(nil, in)
+		if err != nil {
+			return
+		}
+		got, err := NewDecoder(strings.NewReader(string(line))).Next()
+		if err != nil {
+			t.Fatalf("decoding AppendLine(%+v) = %q: error = %v, want none", in, line, err)
+		}
+		if !got.Time.Equal(in.Time) || got.Type != in.Type || got.Query != in.Query {
+			t.Fatalf("decoding AppendLine(%+v) = %+v, want the same event", in, got)
+		}
 	})
 }

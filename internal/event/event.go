@@ -1,6 +1,7 @@
 // Package event defines the raw search and click events the offline
-// popularity build starts from, and a streaming decoder for the JSONL
-// files they are captured in, one event per line:
+// popularity build starts from, the encoder that captures them
+// (AppendLine) and a streaming decoder for the JSONL files they are
+// captured in, one event per line:
 //
 //	{"ts":"2026-11-16T15:02:11Z","type":"search","q":"car rental"}
 //	{"ts":"2026-11-16T15:02:14Z","type":"click","q":"car rental"}
@@ -216,11 +217,11 @@ func parse(line []byte) (Event, Reason, error) {
 	}
 
 	typ := Type(w.Type)
-	if typ != Search && typ != Click {
-		return Event{}, ReasonType, fmt.Errorf(`"type" is not %q or %q`, Search, Click)
+	if err := ValidateType(typ); err != nil {
+		return Event{}, ReasonType, err
 	}
 
-	if err := checkQuery(w.Query); err != nil {
+	if err := ValidateQuery(w.Query); err != nil {
 		return Event{}, ReasonQuery, err
 	}
 
@@ -241,8 +242,19 @@ func syntaxError(err error) error {
 	return errors.New("line is not a JSON object of string fields")
 }
 
-// checkQuery reports why q cannot be an event's query, if it cannot.
-func checkQuery(q string) error {
+// ValidateType reports why t is not an event type, if it is not.
+func ValidateType(t Type) error {
+	if t != Search && t != Click {
+		return fmt.Errorf(`"type" is not %q or %q`, Search, Click)
+	}
+	return nil
+}
+
+// ValidateQuery reports why q cannot be an event's query, if it cannot:
+// blank, over MaxQueryBytes, or holding a control or invisible
+// character, U+FFFD or invalid UTF-8. Its message never quotes q, so it
+// can be returned to whoever sent it.
+func ValidateQuery(q string) error {
 	switch {
 	case strings.TrimSpace(q) == "":
 		return errors.New(`"q" is missing or blank`)
@@ -293,6 +305,32 @@ func invisible(r rune) bool {
 		return true
 	}
 	return unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp, unicode.Other_Default_Ignorable_Code_Point)
+}
+
+// AppendLine appends e to b as one line of the capture format, newline
+// included, which a Decoder reads back as e in UTC. An event a Decoder
+// would reject is an error and b is returned unchanged: an unknown
+// type, a query ValidateQuery rejects, or a time outside the years 0
+// through 9999, which RFC 3339 cannot write.
+func AppendLine(b []byte, e Event) ([]byte, error) {
+	if err := ValidateType(e.Type); err != nil {
+		return b, err
+	}
+	if err := ValidateQuery(e.Query); err != nil {
+		return b, err
+	}
+	if y := e.Time.UTC().Year(); y < 0 || y > 9999 {
+		return b, fmt.Errorf("time is in year %d, outside 0 through 9999", y)
+	}
+	line, err := json.Marshal(wireEvent{
+		TS:    e.Time.UTC().Format(time.RFC3339Nano),
+		Type:  string(e.Type),
+		Query: e.Query,
+	})
+	if err != nil {
+		return b, fmt.Errorf("encode event: %w", err)
+	}
+	return append(append(b, line...), '\n'), nil
 }
 
 // Files returns the event files path names: path itself if it is a
