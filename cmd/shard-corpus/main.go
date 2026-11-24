@@ -1,58 +1,50 @@
-// Command shard-corpus splits popularity corpora along a boundary
-// table: one popularity file per shard, the short-prefix table the
-// router answers short prefixes from, and a manifest tying them to one
-// build id. It runs offline, once per build; nothing here is on the
-// serving path.
+// Command shard-corpus plans how a published build is served sharded:
+// it reads the build's corpus once and writes, beside it, a manifest
+// giving the byte spans of every shard's entries along a boundary
+// table, and the short-prefix table the router answers short prefixes
+// from. Nothing is copied; each shard reads its spans of the one
+// corpus. It runs offline, once per build and table; nothing here is
+// on the serving path.
+//
+// The output is <builds>/<id>/shards-v<table version>-d<depth>/, and
+// the manifest's name inside the builds directory is what the shards and
+// the router are started with. -print-manifest prints that name without
+// planning anything.
 package main
 
 import (
 	"context"
-	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
-	"strings"
+	"path"
 	"syscall"
 	"time"
 
-	"instant-suggest/internal/popularity"
+	"instant-suggest/internal/release"
 	"instant-suggest/internal/shard"
 )
 
-// pathList collects a flag given more than once.
-type pathList []string
-
-func (p *pathList) String() string { return strings.Join(*p, ", ") }
-
-// Set appends one occurrence of the flag.
-func (p *pathList) Set(v string) error {
-	if v == "" {
-		return errors.New("path is empty")
-	}
-	*p = append(*p, v)
-	return nil
-}
-
 func main() {
-	var dataPaths pathList
-	flag.Var(&dataPaths, "data", "JSONL popularity file, or a directory of them, to split; repeat for several (default _data)")
-	tablePath := flag.String("table", "", "boundary table to cut the corpus with (required)")
-	outDir := flag.String("out", "", "directory to write the shard files, short-prefix table and manifest into (required)")
-	buildID := flag.String("build-id", "", "name of this build in the manifest (default the current UTC time)")
+	buildsDir := flag.String("builds", "", "published builds directory, as build-popularity publish writes it (required)")
+	buildID := flag.String("build", "", "id of the build to plan (default the one LATEST names)")
+	tablePath := flag.String("table", "", "boundary table to plan the shards by (required)")
 	depth := flag.Int("depth", 0, "longest prefix the short-prefix table answers (default the table's depth, at least 1)")
+	printManifest := flag.Bool("print-manifest", false, "print the manifest's name inside -builds and exit, without planning or checking that it was planned")
 	flag.Parse()
 
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	if *tablePath == "" || *outDir == "" {
-		logger.Error("-table and -out are required")
+	// Logs go to stderr so that stdout carries only what
+	// -print-manifest prints, for a shell to capture.
+	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+	if *buildsDir == "" || *tablePath == "" {
+		logger.Error("-builds and -table are required")
 		os.Exit(2)
 	}
-	if len(dataPaths) == 0 {
-		dataPaths = pathList{"_data"}
-	}
-	if *buildID == "" {
-		*buildID = time.Now().UTC().Format("20060102T150405Z")
+	if *depth < 0 {
+		logger.Error("-depth is negative", slog.Int("depth", *depth))
+		os.Exit(2)
 	}
 
 	table, err := shard.ReadTable(*tablePath)
@@ -60,44 +52,105 @@ func main() {
 		logger.Error("reading boundary table", slog.Any("error", err))
 		os.Exit(1)
 	}
-	var inputs []string
-	for _, path := range dataPaths {
-		found, err := popularity.Files(path)
+
+	if *printManifest {
+		name, err := manifestName(*buildsDir, *buildID, table, *depth)
 		if err != nil {
-			logger.Error("finding popularity files", slog.String("path", path), slog.Any("error", err))
+			logger.Error("naming the manifest", slog.Any("error", err))
 			os.Exit(1)
 		}
-		inputs = append(inputs, found...)
+		if _, err := fmt.Println(name); err != nil {
+			logger.Error("printing the manifest's name", slog.Any("error", err))
+			os.Exit(1)
+		}
+		return
 	}
 
-	// Ctrl-C should reach the split rather than kill the process, so it
-	// stops between lines and the caller sees a manifest-less output.
+	// Ctrl-C should reach the plan rather than kill the process, so it
+	// stops between lines and leaves the previous manifest in place.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	start := time.Now()
-	result, err := shard.Split(ctx, shard.SplitOptions{
-		Table:   table,
-		Inputs:  inputs,
-		OutDir:  *outDir,
-		BuildID: *buildID,
-		Depth:   *depth,
-	})
+	id, result, err := run(ctx, *buildsDir, *buildID, table, *depth)
 	if err != nil {
-		logger.Error("splitting corpus", slog.Any("error", err))
+		logger.Error("planning shards", slog.Any("error", err))
 		os.Exit(1)
 	}
 
-	perShard := make([]any, 0, 2*len(result.PerShard))
-	for _, id := range table.Shards() {
-		perShard = append(perShard, slog.Int(string(id), result.PerShard[id]))
+	perShard := make([]any, 0, len(result.PerShard))
+	for _, sid := range table.Shards() {
+		perShard = append(perShard, slog.Int(string(sid), result.PerShard[sid]))
 	}
-	logger.Info("split corpus",
+	level := slog.LevelInfo
+	if result.Entries == 0 {
+		// Planned all the same, so an empty build can be served; its
+		// shards then answer nothing.
+		level = slog.LevelWarn
+	}
+	logger.Log(ctx, level, "planned shards",
 		slog.String("manifest", result.Manifest),
-		slog.String("build_id", *buildID),
+		slog.String("build_id", id),
 		slog.Int("table_version", table.Version),
 		slog.Int("entries", result.Entries),
 		slog.Group("per_shard", perShard...),
 		slog.String("elapsed", time.Since(start).String()),
 	)
+}
+
+// run plans build id in dir, or the published build when id is empty,
+// holding the builds directory's lock so a concurrent prune cannot
+// remove the build part-way. It returns the id it planned.
+func run(ctx context.Context, dir, id string, table shard.Table, depth int) (string, shard.PlanResult, error) {
+	unlock, err := release.Lock(dir)
+	if err != nil {
+		return "", shard.PlanResult{}, err
+	}
+	defer unlock()
+
+	id, err = resolveID(dir, id)
+	if err != nil {
+		return "", shard.PlanResult{}, err
+	}
+	corpus, err := release.CorpusName(id)
+	if err != nil {
+		return "", shard.PlanResult{}, err
+	}
+
+	result, err := shard.Plan(ctx, shard.PlanOptions{
+		Table:   table,
+		Dir:     dir,
+		Corpus:  corpus,
+		OutDir:  path.Join(id, shard.PlanDir(table, depth)),
+		BuildID: id,
+		Depth:   depth,
+	})
+	return id, result, err
+}
+
+// manifestName is the name inside dir of the manifest run writes for
+// build id, or the published build when id is empty. It takes no lock
+// and does not look for the manifest: a name printed before a publish
+// finishes, or before run, names a plan that may not exist yet.
+func manifestName(dir, id string, table shard.Table, depth int) (string, error) {
+	id, err := resolveID(dir, id)
+	if err != nil {
+		return "", err
+	}
+	if _, err := release.CorpusName(id); err != nil {
+		return "", err
+	}
+	return path.Join(id, shard.PlanDir(table, depth), shard.ManifestFile), nil
+}
+
+// resolveID is id, or the build LATEST names in dir when id is empty.
+func resolveID(dir, id string) (string, error) {
+	if id != "" {
+		return id, nil
+	}
+	id, _, err := release.Latest(dir)
+	if err != nil {
+		return "", fmt.Errorf("read the published build: %w", err)
+	}
+	return id, nil
 }

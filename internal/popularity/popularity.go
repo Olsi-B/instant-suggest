@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"iter"
 	"os"
 	"strings"
@@ -69,15 +70,45 @@ func isHeaderLine(line string) (bool, error) {
 // iteration, so a consumer that stops on a non-nil error sees every
 // entry up to the bad line and nothing after it.
 func All(path string) iter.Seq2[Entry, error] {
+	return all(func() (fs.File, error) { return os.Open(path) }, path)
+}
+
+// AllFS is All for the file called name in fsys, such as a builds
+// directory opened as an os.Root.
+func AllFS(fsys fs.FS, name string) iter.Seq2[Entry, error] {
+	return all(func() (fs.File, error) { return fsys.Open(name) }, name)
+}
+
+// all is All over whatever open opens, with name labelling errors.
+func all(open func() (fs.File, error), name string) iter.Seq2[Entry, error] {
 	return func(yield func(Entry, error) bool) {
-		f, err := os.Open(path)
+		f, err := open()
 		if err != nil {
 			yield(Entry{}, err)
 			return
 		}
+		// Opened read-only, so a failed Close loses nothing.
 		defer func() { _ = f.Close() }()
 
-		scanner := newScanner(f)
+		for entry, err := range Decode(f, name) {
+			if !yield(entry, err) {
+				return
+			}
+		}
+	}
+}
+
+// Decode returns an iterator over the entries read from r, which holds
+// popularity lines: a whole file, or any run of whole lines cut from
+// one. Header lines are skipped wherever they appear, so a run that
+// starts after the header decodes the same as one that includes it.
+// name labels errors, as a path does for All.
+//
+// r is read once, as iteration proceeds; the iterator is single-use and
+// leaves r open. Failures end the iteration as they do in All.
+func Decode(r io.Reader, name string) iter.Seq2[Entry, error] {
+	return func(yield func(Entry, error) bool) {
+		scanner := newScanner(r)
 		lineNo := 0
 
 		for scanner.Scan() {
@@ -89,7 +120,7 @@ func All(path string) iter.Seq2[Entry, error] {
 
 			header, err := isHeaderLine(line)
 			if err != nil {
-				yield(Entry{}, fmt.Errorf("%s:%d: %w", path, lineNo, err))
+				yield(Entry{}, fmt.Errorf("%s:%d: %w", name, lineNo, err))
 				return
 			}
 			if header {
@@ -98,11 +129,11 @@ func All(path string) iter.Seq2[Entry, error] {
 
 			var entry Entry
 			if err := json.Unmarshal([]byte(line), &entry); err != nil {
-				yield(Entry{}, fmt.Errorf("%s:%d: %w", path, lineNo, err))
+				yield(Entry{}, fmt.Errorf("%s:%d: %w", name, lineNo, err))
 				return
 			}
 			if entry.Query == "" {
-				yield(Entry{}, fmt.Errorf("%s:%d: entry has no %q field", path, lineNo, "q"))
+				yield(Entry{}, fmt.Errorf("%s:%d: entry has no %q field", name, lineNo, "q"))
 				return
 			}
 
@@ -112,7 +143,7 @@ func All(path string) iter.Seq2[Entry, error] {
 		}
 
 		if err := scanner.Err(); err != nil {
-			yield(Entry{}, fmt.Errorf("%s: %w", path, err))
+			yield(Entry{}, fmt.Errorf("%s: %w", name, err))
 		}
 	}
 }
@@ -196,15 +227,33 @@ func AllFiles(paths ...string) iter.Seq2[Entry, error] {
 // format carries ahead of the entries. A file that opens with an entry
 // instead yields the zero Header and no error.
 func ReadHeader(path string) (Header, error) {
-	var header Header
+	return readHeader(func() (fs.File, error) { return os.Open(path) }, path)
+}
 
-	f, err := os.Open(path)
+// ReadHeaderFS is ReadHeader for the file called name in fsys.
+func ReadHeaderFS(fsys fs.FS, name string) (Header, error) {
+	return readHeader(func() (fs.File, error) { return fsys.Open(name) }, name)
+}
+
+// readHeader is ReadHeader of whatever open opens, with name labelling
+// errors.
+func readHeader(open func() (fs.File, error), name string) (Header, error) {
+	f, err := open()
 	if err != nil {
-		return header, err
+		return Header{}, err
 	}
+	// Opened read-only, so a failed Close loses nothing.
 	defer func() { _ = f.Close() }()
 
-	scanner := newScanner(f)
+	return decodeHeader(f, name)
+}
+
+// decodeHeader is ReadHeader for a corpus read from r. It reads r only
+// as far as the first non-blank line.
+func decodeHeader(r io.Reader, name string) (Header, error) {
+	var header Header
+
+	scanner := newScanner(r)
 	lineNo := 0
 
 	for scanner.Scan() {
@@ -216,19 +265,19 @@ func ReadHeader(path string) (Header, error) {
 
 		isHeader, err := isHeaderLine(line)
 		if err != nil {
-			return Header{}, fmt.Errorf("%s:%d: %w", path, lineNo, err)
+			return Header{}, fmt.Errorf("%s:%d: %w", name, lineNo, err)
 		}
 		if !isHeader {
 			return header, nil // entries have started; there is no header
 		}
 		if err := json.Unmarshal([]byte(line), &header); err != nil {
-			return Header{}, fmt.Errorf("%s:%d: %w", path, lineNo, err)
+			return Header{}, fmt.Errorf("%s:%d: %w", name, lineNo, err)
 		}
 		return header, nil
 	}
 
 	if err := scanner.Err(); err != nil {
-		return Header{}, fmt.Errorf("%s: %w", path, err)
+		return Header{}, fmt.Errorf("%s: %w", name, err)
 	}
 	return header, nil
 }

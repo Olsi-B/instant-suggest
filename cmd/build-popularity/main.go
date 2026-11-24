@@ -2,7 +2,7 @@
 // rollups of search and click activity into the popularity corpus the
 // index is ranked by. Nothing here is on the serving path.
 //
-// It has four subcommands. rollup aggregates one UTC day of raw search
+// It has five subcommands. rollup aggregates one UTC day of raw search
 // and click events into that day's rollup, replacing any rollup the day
 // already has:
 //
@@ -34,13 +34,17 @@
 // publish is the gate in front of serving. It validates a built corpus,
 // compares it with the build currently published in a builds directory,
 // and only if it passes makes it the published one; a rejected build
-// leaves the previous one published and exits non-zero. After a
-// successful publish it deletes all but the -keep newest builds,
-// always sparing the published one:
+// leaves the previous one published and exits non-zero:
 //
 //	build-popularity publish -corpus _build/popularity.jsonl -builds _build/builds
 //
-// The images are built from the corpus LATEST names (see Containerfile).
+// prune deletes all but the -keep newest builds, always sparing the
+// published one. It is a step of its own, never part of a publish,
+// because a deployment pinned to an older build reads it from the
+// builds directory at every restart; prune only once nothing still
+// serves the builds it would remove:
+//
+//	build-popularity prune -builds _build/builds -keep 3
 package main
 
 import (
@@ -58,6 +62,7 @@ import (
 	"time"
 
 	"instant-suggest/internal/event"
+	"instant-suggest/internal/jsonlfile"
 	"instant-suggest/internal/popularity"
 	"instant-suggest/internal/rank"
 	"instant-suggest/internal/release"
@@ -85,6 +90,7 @@ commands:
   import   derive daily rollups from the "days" counts in popularity corpora
   build    score rollups into a popularity corpus
   publish  check a built corpus against the published one and publish it if it passes
+  prune    delete all but the newest published builds
 
 Run build-popularity <command> -h for a command's flags.
 `
@@ -112,6 +118,8 @@ func main() {
 		code = runBuild(ctx, logger, os.Args[2:])
 	case "publish":
 		code = runPublish(ctx, logger, os.Args[2:])
+	case "prune":
+		code = runPrune(ctx, logger, os.Args[2:])
 	case "-h", "-help", "--help", "help":
 		if _, err := fmt.Fprint(os.Stdout, usage); err != nil {
 			fmt.Fprintf(os.Stderr, "write usage: %v\n", err)
@@ -197,6 +205,11 @@ func runRollup(ctx context.Context, logger *slog.Logger, args []string) int {
 	var files []string
 	for _, path := range events {
 		found, err := event.Files(path)
+		// An empty directory is a day nothing was captured, which rolls
+		// up to an empty rollup; a missing path is still an error.
+		if errors.Is(err, jsonlfile.ErrNoFiles) {
+			continue
+		}
 		if err != nil {
 			logger.Error("finding event files", slog.Any("error", err))
 			return 1
@@ -246,11 +259,16 @@ func runRollup(ctx context.Context, logger *slog.Logger, args []string) int {
 		slog.Int("rows", stats.Rows),
 		slog.String("elapsed", time.Since(start).String()),
 	)
-	// Rejected lines are skipped rather than fatal, so they are the one
-	// sign of a writer emitting a bad format.
-	if invalid > 0 {
+	switch {
+	case stats.Events == 0:
+		// Not an error, so a quiet day still has a rollup, but it is
+		// also what the wrong -events or -day looks like.
+		logger.Warn("no valid events on the day; wrote an empty rollup", attrs...)
+	case invalid > 0:
+		// Rejected lines are skipped rather than fatal, so they are the
+		// one sign of a writer emitting a bad format.
 		logger.Warn("rolled up events, skipping invalid lines", attrs...)
-	} else {
+	default:
 		logger.Info("rolled up events", attrs...)
 	}
 	return 0
@@ -365,17 +383,14 @@ func runBuild(ctx context.Context, logger *slog.Logger, args []string) int {
 	return 0
 }
 
-// defaultKeep is publish's default -keep: the published build and two
-// to roll back to. Each build is a whole corpus, and the image build
-// sends every kept one as context, so keeping more costs on both.
+// defaultKeep is prune's default -keep: the published build and two to
+// roll back to. Each build is a whole corpus on disk.
 const defaultKeep = 3
 
 func runPublish(ctx context.Context, logger *slog.Logger, args []string) int {
 	fs := flag.NewFlagSet("publish", flag.ContinueOnError)
 	corpus := fs.String("corpus", "", "built popularity corpus to publish (required)")
 	builds := fs.String("builds", "", "directory of published builds and their LATEST pointer (required)")
-	maxCountChange := fs.Float64("max-count-change", release.DefaultMaxCountChange, "largest relative change in entry count allowed; 0 allows none")
-	keep := fs.Int("keep", defaultKeep, "builds to keep after a successful publish, the published one included; 0 keeps every build")
 	if code := parseFlags(fs, args); code >= 0 {
 		return code
 	}
@@ -383,13 +398,9 @@ func runPublish(ctx context.Context, logger *slog.Logger, args []string) int {
 		logger.Error("-corpus and -builds are required")
 		return 2
 	}
-	if *keep < 0 {
-		logger.Error("-keep is negative", slog.Int("keep", *keep))
-		return 2
-	}
 
 	start := time.Now()
-	report, err := release.Publish(ctx, *corpus, *builds, release.Thresholds{MaxCountChange: *maxCountChange})
+	report, err := release.Publish(ctx, *corpus, *builds)
 	if errors.Is(err, release.ErrLocked) {
 		logger.Error("another publish is running against -builds; nothing was changed",
 			slog.String("builds", *builds), slog.String("corpus", *corpus), slog.Any("error", err))
@@ -413,23 +424,50 @@ func runPublish(ctx context.Context, logger *slog.Logger, args []string) int {
 		return 1
 	}
 
-	// Pruning runs only once the build is published, so a rejected or
-	// failed publish never costs a rollback target. Its outcome goes on
-	// the same log line, which stays the one record of the run.
-	if *keep > 0 {
-		removed, err := release.Prune(ctx, *builds, *keep)
-		attrs = append(attrs, slog.Any("pruned", removed))
-		if err != nil {
-			attrs = append(attrs, slog.Any("error", err))
-			logger.Error("published build, but pruning old builds failed", attrs...)
-			return 1
-		}
-	}
-	if report.Unchanged {
+	switch {
+	case report.Unchanged:
 		logger.Info("build is already the published one", attrs...)
-	} else {
+	case report.Entries == 0:
+		// Allowed so a day without events still publishes a build to
+		// serve, but every request against it gets no completions.
+		logger.Warn("published an empty build; it serves no completions", attrs...)
+	default:
 		logger.Info("published build", attrs...)
 	}
+	return 0
+}
+
+func runPrune(ctx context.Context, logger *slog.Logger, args []string) int {
+	fs := flag.NewFlagSet("prune", flag.ContinueOnError)
+	builds := fs.String("builds", "", "directory of published builds and their LATEST pointer (required)")
+	keep := fs.Int("keep", defaultKeep, "builds to keep, the published one included; at least 1")
+	if code := parseFlags(fs, args); code >= 0 {
+		return code
+	}
+	if *builds == "" {
+		logger.Error("-builds is required")
+		return 2
+	}
+	if *keep < 1 {
+		logger.Error("-keep must be at least 1: the published build is always kept", slog.Int("keep", *keep))
+		return 2
+	}
+
+	removed, err := release.Prune(ctx, *builds, *keep)
+	// removed holds what went before a failure too, so it is logged
+	// either way.
+	attrs := []any{slog.String("builds", *builds), slog.Int("keep", *keep), slog.Any("pruned", removed)}
+	if errors.Is(err, release.ErrLocked) {
+		attrs = append(attrs, slog.Any("error", err))
+		logger.Error("a publish or prune is running against -builds; nothing was removed", attrs...)
+		return 1
+	}
+	if err != nil {
+		attrs = append(attrs, slog.Any("error", err))
+		logger.Error("pruning builds", attrs...)
+		return 1
+	}
+	logger.Info("pruned builds", attrs...)
 	return 0
 }
 

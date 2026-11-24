@@ -24,9 +24,9 @@ type Completion struct {
 // Suggester answers prefix queries from a radix tree held in memory.
 //
 // The tree is built once at startup and never mutated afterwards, so
-// concurrent requests read it without locking. A rebuild would follow
-// the design's swap approach: build the next tree off to the side, then
-// atomically replace the pointer readers follow.
+// concurrent requests read it without locking. A rebuild would build
+// the next tree off to the side, then atomically replace the pointer
+// readers follow, so no request ever sees a tree half built.
 type Suggester struct {
 	tree *index.RankedTree
 }

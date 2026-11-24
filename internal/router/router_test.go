@@ -36,17 +36,18 @@ var corpus = []popularity.Entry{
 	{Query: "sofa", Score: 7000},
 }
 
-// manifest returns a manifest over table with placeholder files; the
-// router never opens them.
+// manifest returns a manifest over table with placeholder spans; the
+// router never reads the corpus.
 func manifest() *shard.Manifest {
 	return &shard.Manifest{
 		BuildID: "b1",
 		Table:   table,
-		Corpora: map[shard.ID]shard.Files{
-			"lo": {Files: []string{"lo/popularity.jsonl"}},
-			"hi": {Files: []string{"hi/popularity.jsonl"}},
+		Corpus:  "b1/popularity.jsonl",
+		Parts: map[shard.ID]shard.Part{
+			"lo": {Spans: []shard.Span{{Offset: 100, Length: 50}}, Entries: 2},
+			"hi": {Spans: []shard.Span{{Offset: 150, Length: 50}}, Entries: 3},
 		},
-		ShortPrefix: shard.ShortPrefixFile,
+		ShortPrefix: "b1/shards-v1/" + shard.ShortPrefixFile,
 	}
 }
 

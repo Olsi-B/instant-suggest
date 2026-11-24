@@ -3,9 +3,9 @@
 //
 //	<dir>/<YYYY-MM-DD>/<HH>/<name>-<n>.jsonl
 //
-// It is its own process so the suggest path stays read-only (DESIGN.md
-// §7.2): nothing here is loaded by instant-suggest, and an overloaded
-// writer drops events rather than slowing anyone down.
+// It is its own process so the suggest path stays read-only: nothing
+// here is loaded by instant-suggest, and an overloaded writer drops
+// events rather than slowing anyone down.
 package main
 
 import (

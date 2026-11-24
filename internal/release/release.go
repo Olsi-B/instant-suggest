@@ -1,9 +1,8 @@
 // Package release is the gate between a popularity build and the
 // corpus that is served. A build is published only if it is a
-// well-formed corpus and does not differ from the build it replaces by
-// more than the thresholds allow; otherwise the previous build stays
-// published (DESIGN.md: a failed build keeps serving the last good
-// trie).
+// well-formed corpus and passes its checks against the build it
+// replaces; otherwise the previous build stays published, so a bad
+// build leaves servers on the last good one.
 //
 // Published builds live in one directory:
 //
@@ -27,17 +26,14 @@ package release
 
 import (
 	"bufio"
-	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
-	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -45,9 +41,6 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
-
-	"instant-suggest/internal/popularity"
-	"instant-suggest/internal/suggest"
 )
 
 const (
@@ -58,10 +51,6 @@ const (
 	// lockFile is the file Publish and Prune lock the directory with.
 	lockFile = ".lock"
 
-	// DefaultMaxCountChange is DefaultThresholds' largest relative
-	// change in entry count.
-	DefaultMaxCountChange = 0.2
-
 	// publishedMode is what published files are readable with.
 	// CreateTemp makes files owner-only, which would hide a build from
 	// a server running as another user.
@@ -69,12 +58,16 @@ const (
 
 	popularityFormat = "popularity"
 	cancelEvery      = 4096
-	maxLine          = 4 << 20
+
+	// MaxLine bounds one line of a published corpus, as popularity's
+	// reader does. A reader that relies on the gate's guarantees sizes
+	// its buffer by it.
+	MaxLine = 4 << 20
 )
 
 // ErrRejected is returned by Publish when the candidate is a valid
-// corpus but differs from the published build by more than the
-// thresholds allow. The Report says which checks failed.
+// corpus but fails a check against the published build. The Report
+// says which checks failed.
 var ErrRejected = errors.New("build rejected by the release gate")
 
 // ErrLocked is returned by Publish and Prune when another publish or
@@ -85,7 +78,6 @@ var ErrLocked = errors.New("another publish holds the builds directory")
 var (
 	errNoHeader      = errors.New("corpus has no popularity header")
 	errNoGeneratedAt = errors.New(`header has no valid "generated_at"`)
-	errEmpty         = errors.New("corpus holds no entries")
 	errNoQuery       = errors.New(`entry has no "q" field`)
 	errNotNormalized = errors.New("query is not in normalized form")
 	errOutOfOrder    = errors.New("query does not sort after the one before it")
@@ -103,9 +95,6 @@ type Check string
 
 // The comparisons a Failure can name.
 const (
-	// CheckCount fails when the entry count changes by more than
-	// Thresholds.MaxCountChange.
-	CheckCount Check = "count"
 	// CheckVanished fails when a first character that began some query
 	// begins none, the sign of a missing key range.
 	CheckVanished Check = "vanished"
@@ -117,26 +106,13 @@ type Failure struct {
 	Detail string
 }
 
-// Thresholds bounds how far a build may move from the published one.
-// Every field is used as given, zero included: start from
-// DefaultThresholds to change only some of them.
-type Thresholds struct {
-	// MaxCountChange is the largest |new−old|/old entry count allowed;
-	// 0 allows no change at all.
-	MaxCountChange float64
-}
-
-// DefaultThresholds returns the thresholds the build-popularity
-// publish command defaults to.
-func DefaultThresholds() Thresholds {
-	return Thresholds{MaxCountChange: DefaultMaxCountChange}
-}
-
 // Comparison is how the candidate measured against the published build.
 type Comparison struct {
 	PreviousID      string
 	PreviousEntries int
-	// CountChange is (new−old)/old, signed.
+	// CountChange is (new−old)/old, signed, for the operator to see; no
+	// check limits it. It is 0 when the published build is empty, since
+	// no change is relative to nothing.
 	CountChange float64
 	// Vanished are the first characters that began some query in the
 	// published build and begin none in the candidate, sorted.
@@ -165,9 +141,12 @@ type Report struct {
 //
 // The corpus is validated as it is copied, so what is checked is
 // exactly what gets published: it must open with a popularity header
-// carrying generated_at, hold at least one entry, list queries
-// normalized and strictly ascending (rank.Build's output), and carry
-// only finite non-negative scores. A corpus that does not is an error,
+// carrying generated_at, list queries normalized and strictly ascending
+// (rank.Build's output), and carry only finite non-negative scores. A
+// corpus of no entries is valid, so a day without activity still
+// publishes a build; against a non-empty published build it fails the
+// vanished check, since no first character begins a query any more. A
+// corpus that does not is an error,
 // not a rejection. A valid one is then compared with the published
 // build, if there is one; any failed check returns ErrRejected with the
 // Report saying why.
@@ -186,14 +165,11 @@ type Report struct {
 // the directory after LATEST's rename fails: LATEST may then name the
 // new build, but is not known to survive a crash. Either way, Latest
 // says what is published.
-func Publish(ctx context.Context, candidate, dir string, th Thresholds) (report Report, err error) {
-	if err := th.validate(); err != nil {
-		return Report{}, err
-	}
+func Publish(ctx context.Context, candidate, dir string) (report Report, err error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return Report{}, err
 	}
-	unlock, err := lock(dir)
+	unlock, err := Lock(dir)
 	if err != nil {
 		return Report{}, err
 	}
@@ -247,7 +223,7 @@ func Publish(ctx context.Context, candidate, dir string, th Thresholds) (report 
 		if err != nil {
 			return Report{}, fmt.Errorf("published build %s: %w", prevID, err)
 		}
-		c, failures := compare(prev, cand, th)
+		c, failures := compare(prev, cand)
 		c.PreviousID = prevID
 		report.Previous, report.Failures = &c, failures
 		if len(failures) > 0 {
@@ -308,6 +284,17 @@ func Latest(dir string) (id, path string, err error) {
 	return id, filepath.Join(dir, id, CorpusFile), nil
 }
 
+// CorpusName returns the name of build id's corpus inside a builds
+// directory, slash-separated as an fs.FS rooted at that directory
+// opens it. Anything that is not shaped like an id is refused, since
+// the result is used as a path.
+func CorpusName(id string) (string, error) {
+	if !idPattern.MatchString(id) {
+		return "", fmt.Errorf("%w %q", errBadID, id)
+	}
+	return id + "/" + CorpusFile, nil
+}
+
 // Prune removes builds from dir until keep are left: the published
 // one, which is never removed, and the newest others. Newest is by the
 // as-of date in the id, then by when the build's corpus was written,
@@ -323,7 +310,7 @@ func Prune(ctx context.Context, dir string, keep int) (removed []string, err err
 	if keep < 1 {
 		return nil, fmt.Errorf("keep %d builds: at least the published one must be kept", keep)
 	}
-	unlock, err := lock(dir)
+	unlock, err := Lock(dir)
 	if err != nil {
 		return nil, err
 	}
@@ -380,15 +367,6 @@ func Prune(ctx context.Context, dir string, keep int) (removed []string, err err
 		removed = append(removed, d.id)
 	}
 	return removed, nil
-}
-
-// validate rejects thresholds no gate could use.
-func (t Thresholds) validate() error {
-	// Written as a negated range check so NaN fails it too.
-	if !(t.MaxCountChange >= 0) {
-		return fmt.Errorf("max count change %v is negative", t.MaxCountChange)
-	}
-	return nil
 }
 
 // summary is what the gate knows about a corpus after reading it once.
@@ -467,44 +445,23 @@ func scanFile(ctx context.Context, path string) (summary, error) {
 func scan(ctx context.Context, r io.Reader) (summary, error) {
 	h := sha256.New()
 	scanner := bufio.NewScanner(io.TeeReader(r, h))
-	scanner.Buffer(make([]byte, 0, 64*1024), maxLine)
+	scanner.Buffer(make([]byte, 0, 64*1024), MaxLine)
 
 	s := summary{firsts: make(map[string]struct{})}
-	var (
-		lineNo     int
-		headerSeen bool
-		prev       string
-	)
-	for scanner.Scan() {
-		lineNo++
+	var v Validator
+	for lineNo := 1; scanner.Scan(); lineNo++ {
 		if lineNo%cancelEvery == 0 {
 			if err := ctx.Err(); err != nil {
 				return summary{}, err
 			}
 		}
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 {
-			continue
-		}
-
-		if !headerSeen {
-			at, err := parseHeader(line)
-			if err != nil {
-				return summary{}, fmt.Errorf("line %d: %w", lineNo, err)
-			}
-			s.generatedAt, headerSeen = at, true
-			continue
-		}
-
-		var e popularity.Entry
-		if err := json.Unmarshal(line, &e); err != nil {
+		e, ok, err := v.Line(scanner.Bytes())
+		if err != nil {
 			return summary{}, fmt.Errorf("line %d: %w", lineNo, err)
 		}
-		if err := checkEntry(e, prev, s.entries > 0); err != nil {
-			return summary{}, fmt.Errorf("line %d: %w", lineNo, err)
+		if !ok {
+			continue
 		}
-		prev = e.Query
-		s.entries++
 		// json.Unmarshal replaces invalid UTF-8 with U+FFFD, so the
 		// first rune decodes to a whole character.
 		_, size := utf8.DecodeRuneInString(e.Query)
@@ -513,55 +470,19 @@ func scan(ctx context.Context, r io.Reader) (summary, error) {
 	if err := scanner.Err(); err != nil {
 		return summary{}, err
 	}
-	if !headerSeen {
-		return summary{}, errNoHeader
+	if err := v.Finish(); err != nil {
+		return summary{}, err
 	}
-	if s.entries == 0 {
-		return summary{}, errEmpty
-	}
+	s.generatedAt, s.entries = v.GeneratedAt(), v.Entries()
 	s.hash = h.Sum(nil)
 	return s, ctx.Err()
 }
 
-// parseHeader decodes a corpus header and returns its generated_at.
-func parseHeader(line []byte) (time.Time, error) {
-	var h popularity.Header
-	if err := json.Unmarshal(line, &h); err != nil {
-		return time.Time{}, err
-	}
-	if h.Format != popularityFormat {
-		return time.Time{}, fmt.Errorf("%w: format is %q", errNoHeader, h.Format)
-	}
-	at, err := time.Parse(time.RFC3339, h.GeneratedAt)
-	if err != nil {
-		return time.Time{}, fmt.Errorf("%w: %q", errNoGeneratedAt, h.GeneratedAt)
-	}
-	// Kept in the header's own offset: the id carries the as-of date
-	// the writer meant, and converting to UTC would move a positive
-	// offset's midnight to the day before.
-	return at, nil
-}
-
-// checkEntry reports why e cannot follow prev in a published corpus.
-func checkEntry(e popularity.Entry, prev string, started bool) error {
-	switch {
-	case e.Query == "":
-		return errNoQuery
-	case e.Query != suggest.Normalize(e.Query):
-		return fmt.Errorf("%w: %q", errNotNormalized, e.Query)
-	case started && e.Query <= prev:
-		return fmt.Errorf("%w: %q after %q", errOutOfOrder, e.Query, prev)
-	case math.IsNaN(e.Score) || math.IsInf(e.Score, 0) || e.Score < 0:
-		return fmt.Errorf("%w: %v for %q", errBadScore, e.Score, e.Query)
-	}
-	return nil
-}
-
 // compare measures cand against prev and lists the checks it fails.
-func compare(prev, cand summary, th Thresholds) (Comparison, []Failure) {
-	c := Comparison{
-		PreviousEntries: prev.entries,
-		CountChange:     float64(cand.entries-prev.entries) / float64(prev.entries),
+func compare(prev, cand summary) (Comparison, []Failure) {
+	c := Comparison{PreviousEntries: prev.entries}
+	if prev.entries > 0 {
+		c.CountChange = float64(cand.entries-prev.entries) / float64(prev.entries)
 	}
 	for first := range prev.firsts {
 		if _, ok := cand.firsts[first]; !ok {
@@ -571,11 +492,6 @@ func compare(prev, cand summary, th Thresholds) (Comparison, []Failure) {
 	slices.Sort(c.Vanished)
 
 	var failures []Failure
-	if math.Abs(c.CountChange) > th.MaxCountChange {
-		failures = append(failures, Failure{CheckCount, fmt.Sprintf(
-			"entries went from %d to %d (%+.1f%%), more than the %.1f%% allowed",
-			prev.entries, cand.entries, 100*c.CountChange, 100*th.MaxCountChange)})
-	}
 	if len(c.Vanished) > 0 {
 		failures = append(failures, Failure{CheckVanished, fmt.Sprintf(
 			"no query begins with %q any more", c.Vanished)})

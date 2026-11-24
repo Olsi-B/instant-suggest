@@ -42,7 +42,7 @@ func TestPublishReportsFailedCleanup(t *testing.T) {
 		writeErr <- feedThenBreak(fifo, dir, valid.String())
 	}()
 
-	_, err := Publish(t.Context(), fifo, dir, DefaultThresholds())
+	_, err := Publish(t.Context(), fifo, dir)
 	if werr := <-writeErr; werr != nil {
 		t.Fatalf("feeding the FIFO: %v", werr)
 	}
@@ -121,7 +121,7 @@ func TestPublishFailedDiscardLeavesLatest(t *testing.T) {
 			src, root := t.TempDir(), t.TempDir()
 			dir := filepath.Join(root, "builds")
 			for i, b := range tc.before {
-				publish(t, writeFile(t, src, fmt.Sprintf("before%d.jsonl", i), b), dir, DefaultThresholds())
+				publish(t, writeFile(t, src, fmt.Sprintf("before%d.jsonl", i), b), dir)
 			}
 			wantLatest := latest(t, dir)
 
@@ -134,7 +134,7 @@ func TestPublishFailedDiscardLeavesLatest(t *testing.T) {
 				writeErr <- feedThenBlockRemove(fifo, dir, root, body)
 			}()
 
-			r, err := Publish(t.Context(), fifo, dir, DefaultThresholds())
+			r, err := Publish(t.Context(), fifo, dir)
 			if werr := <-writeErr; werr != nil {
 				t.Fatalf("feeding the FIFO: %v", werr)
 			}

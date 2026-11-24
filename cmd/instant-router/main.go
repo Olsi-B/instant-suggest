@@ -55,7 +55,8 @@ func (s shardList) Set(v string) error {
 func main() {
 	addr := flag.String("addr", ":8080", "address to listen on")
 	debugAddr := flag.String("debug-addr", "", "address for the pprof and runtime-counter endpoints; off when empty")
-	manifestPath := flag.String("manifest", "", "manifest of the build to route for (required)")
+	buildsDir := flag.String("builds", "", "published builds directory the manifest is in, read-only (required)")
+	manifestName := flag.String("manifest", "", "name inside -builds of the shard manifest to route for, as shard-corpus prints it (required)")
 	shards := make(shardList)
 	flag.Var(shards, "shard", "address of one shard as id=url; repeat for each shard")
 	shardTimeout := flag.Duration("shard-timeout", 300*time.Millisecond, "bound on one call to a shard")
@@ -64,19 +65,14 @@ func main() {
 	flag.Parse()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel}))
-	if *manifestPath == "" {
-		logger.Error("-manifest is required")
+	if *buildsDir == "" || *manifestName == "" {
+		logger.Error("-builds and -manifest are required")
 		os.Exit(2)
 	}
 
-	m, err := shard.ReadManifest(*manifestPath)
+	m, short, err := readBuild(*buildsDir, *manifestName)
 	if err != nil {
-		logger.Error("reading manifest", slog.Any("error", err))
-		os.Exit(1)
-	}
-	short, err := shard.ReadShortPrefix(m.ShortPrefixPath())
-	if err != nil {
-		logger.Error("reading short-prefix table", slog.Any("error", err))
+		logger.Error("reading the build", slog.Any("error", err))
 		os.Exit(1)
 	}
 
@@ -105,12 +101,7 @@ func main() {
 		logger.Error("configuring router", slog.Any("error", err))
 		os.Exit(1)
 	}
-	logger.Info("routing",
-		slog.String("build_id", m.BuildID),
-		slog.Int("table_version", m.Version),
-		slog.Int("shards", len(m.Shards())),
-		slog.Int("short_prefix_depth", short.Depth()),
-	)
+	logRouting(logger, m, short)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -130,4 +121,50 @@ func main() {
 		logger.Error("server exited", slog.Any("error", err))
 		os.Exit(1)
 	}
+}
+
+// logRouting reports the build the router serves: at Info normally, at
+// Warn when the build holds no entries. An empty build is served, so a
+// day without activity still has one, but every request then gets no
+// completions.
+func logRouting(logger *slog.Logger, m *shard.Manifest, short *shard.ShortPrefix) {
+	var entries int
+	for _, part := range m.Parts {
+		entries += part.Entries
+	}
+	attrs := []any{
+		slog.String("build_id", m.BuildID),
+		slog.Int("table_version", m.Version),
+		slog.Int("shards", len(m.Shards())),
+		slog.Int("entries", entries),
+		slog.Int("short_prefix_depth", short.Depth()),
+	}
+	if entries == 0 {
+		logger.Warn("routing an empty build; every request gets no completions", attrs...)
+		return
+	}
+	logger.Info("routing", attrs...)
+}
+
+// readBuild reads the manifest called name in the builds directory dir
+// and the short-prefix table it names. Both are read once, at startup;
+// the router never reads the directory again.
+func readBuild(dir, name string) (*shard.Manifest, *shard.ShortPrefix, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open builds directory: %w", err)
+	}
+	// Read-only, and both files are closed by the time it returns, so
+	// closing it loses nothing.
+	defer func() { _ = root.Close() }()
+
+	m, err := shard.ReadManifest(root.FS(), name)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read manifest: %w", err)
+	}
+	short, err := shard.ReadShortPrefix(root.FS(), m.ShortPrefix)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read short-prefix table: %w", err)
+	}
+	return m, short, nil
 }

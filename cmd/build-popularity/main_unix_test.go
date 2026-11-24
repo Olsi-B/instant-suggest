@@ -54,3 +54,33 @@ func TestRunPublishLocked(t *testing.T) {
 		t.Errorf("LATEST = %q after a locked publish, want it left at %q", after, before)
 	}
 }
+
+// TestRunPruneLocked checks that a prune against a builds directory
+// another run holds exits 1 with the locked message and removes nothing.
+func TestRunPruneLocked(t *testing.T) {
+	t.Parallel()
+
+	builds := publishFive(t)
+	path := filepath.Join(builds, ".lock")
+	other, err := os.Open(path)
+	if err != nil {
+		t.Fatalf("Open(%q) error = %v, want none", path, err)
+	}
+	t.Cleanup(func() {
+		if err := other.Close(); err != nil {
+			t.Errorf("Close(%q) error = %v, want none", path, err)
+		}
+	})
+	if err := syscall.Flock(int(other.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("Flock(%q) error = %v, want none", path, err)
+	}
+
+	args := []string{"-builds", builds, "-keep", "1"}
+	code, record := prune(t, args...)
+	if want := "a publish or prune is running against -builds; nothing was removed"; code != 1 || record["msg"] != want {
+		t.Errorf("runPrune(%q) while locked = %d, %q, want 1, %q (log %v)", args, code, record["msg"], want, record)
+	}
+	if left := buildDirs(t, builds); len(left) != 5 {
+		t.Errorf("builds left after a locked prune = %v, want all 5", left)
+	}
+}

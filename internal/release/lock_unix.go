@@ -10,11 +10,15 @@ import (
 	"syscall"
 )
 
-// lock takes the builds directory's lock, or returns ErrLocked at once
+// Lock takes the builds directory's lock, or returns ErrLocked at once
 // if another process holds it. The lock is flock(2) on dir/.lock, so
 // the kernel drops it when the holder exits, crash or not, and a stale
 // lock file never blocks the next run. unlock releases it.
-func lock(dir string) (unlock func(), err error) {
+//
+// Publish and Prune take it themselves. Anything else that writes into
+// a build's directory, such as a shard manifest, takes it too, so a
+// Prune cannot remove the build part-way through the write.
+func Lock(dir string) (unlock func(), err error) {
 	path := filepath.Join(dir, lockFile)
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, publishedMode)
 	if err != nil {

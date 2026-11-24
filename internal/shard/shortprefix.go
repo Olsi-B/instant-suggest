@@ -3,7 +3,7 @@ package shard
 import (
 	"encoding/json"
 	"fmt"
-	"os"
+	"io/fs"
 	"slices"
 	"unicode/utf8"
 
@@ -17,7 +17,7 @@ import (
 // several shards and merging; because the prefixes that span shards are
 // also the most-typed ones, the same table is the hot-prefix cache.
 //
-// It is built by Split from the same pass that writes the shard files,
+// It is built by Plan from the same pass that locates the shards' spans,
 // so it can never disagree with them. Reads are safe for concurrent
 // use once building is done.
 type ShortPrefix struct {
@@ -120,15 +120,16 @@ func (p *ShortPrefix) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// ReadShortPrefix decodes the table at path.
-func ReadShortPrefix(path string) (*ShortPrefix, error) {
-	data, err := os.ReadFile(path)
+// ReadShortPrefix decodes the table called name in fsys, the builds
+// directory a manifest's ShortPrefix is named in.
+func ReadShortPrefix(fsys fs.FS, name string) (*ShortPrefix, error) {
+	data, err := fs.ReadFile(fsys, name)
 	if err != nil {
 		return nil, err
 	}
 	var p ShortPrefix
 	if err := json.Unmarshal(data, &p); err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+		return nil, fmt.Errorf("%s: %w", name, err)
 	}
 	return &p, nil
 }

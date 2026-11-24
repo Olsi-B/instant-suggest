@@ -3,7 +3,7 @@
 //
 // A query's score is its activity over a window of days, each day
 // weighted down by its age so that yesterday's fad sinks below today's
-// rising query (DESIGN.md §10.1):
+// rising query:
 //
 //	score = Σ activity_d × decay^age_d        activity_d = searches_d + clickWeight × clicks_d
 //

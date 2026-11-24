@@ -56,7 +56,6 @@ const (
 )
 
 var (
-	errNoEvents     = errors.New("no valid events on the day")
 	errCorruptSpill = errors.New("corrupt spill file")
 )
 
@@ -156,9 +155,10 @@ func (s *EventStats) addInvalid(path string, e *event.InvalidError) {
 // A row counts a normalized query's searches and clicks. Lines that
 // are not valid
 // events are counted by reason in the returned stats and skipped; a
-// failure to read a file is an error. A day with no valid events is an
-// error too, since an empty rollup almost always means the wrong files
-// or the wrong day.
+// failure to read a file is an error. A day with no valid events, no
+// files included, writes a rollup of no rows: a day without activity is
+// still a day of the window. stats.Events is then 0, and a caller that
+// suspects the wrong files or the wrong day should say so.
 //
 // The input does not have to fit in memory. Events are first spilled,
 // hash-partitioned by query, into opts.Partitions files; each partition
@@ -179,9 +179,6 @@ func FromEvents(ctx context.Context, files []string, dir string, opts EventOptio
 // fromEvents is FromEvents with the spill directory removed by
 // removeAll, which a test replaces to make the cleanup fail.
 func fromEvents(ctx context.Context, files []string, dir string, opts EventOptions, removeAll func(string) error) (stats EventStats, err error) {
-	if len(files) == 0 {
-		return EventStats{}, errors.New("no event files to roll up")
-	}
 	if err := opts.Validate(); err != nil {
 		return EventStats{}, err
 	}
@@ -229,10 +226,6 @@ func fromEvents(ctx context.Context, files []string, dir string, opts EventOptio
 	if err != nil {
 		return stats, fmt.Errorf("spill events: %w", err)
 	}
-	if stats.Events == 0 {
-		return stats, fmt.Errorf("%w %s (%d files, %d on other days)", errNoEvents, day.Format(time.DateOnly), stats.Files, stats.OtherDay)
-	}
-
 	runs, err := aggregateAll(ctx, spills, opts.Workers)
 	if err != nil {
 		return stats, fmt.Errorf("aggregate events: %w", err)

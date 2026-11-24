@@ -9,104 +9,69 @@ WORKDIR /src
 COPY go.mod ./
 RUN go mod download
 
-# --- corpus stage ----------------------------------------------------------
-# Picks the corpus every image serves: the build _build/builds/LATEST
-# names, which `build-popularity publish` moves only after a build has
-# passed the release gate. Run the offline build and publish before
-# `podman build` (CLAUDE.md, "The offline build"); without a LATEST
-# this stage fails rather than build an image with nothing to serve.
-#
-# Only the chosen corpus leaves this stage, so each image holds one
-# corpus however many builds are kept for rollback, but every kept build
-# is sent as context: publish's -keep is what bounds it. The builds are
-# COPYed rather than bind-mounted so that a new LATEST is a changed
-# layer, which every stage after this one rebuilds from; a mount's
-# contents are not reliably part of the cache key.
-FROM docker.io/library/golang:1.27 AS corpus
-COPY _build/builds/ /builds/
-# The id is checked before it is used as a path, as release.Latest does.
-RUN set -eu; \
-    id="$(cat /builds/LATEST)"; \
-    if ! printf '%s\n' "$id" | grep -Eqx '[0-9]{8}-[0-9a-f]{12}'; then \
-        echo "_build/builds/LATEST holds \"$id\", not a build id" >&2; \
-        exit 1; \
-    fi; \
-    mkdir -p /out/corpus; \
-    cp "/builds/$id/popularity.jsonl" /out/corpus/popularity.jsonl; \
-    printf '%s\n' "$id" >/out/BUILD_ID
-
 # --- build stage -----------------------------------------------------------
 FROM base AS build
-# Only the source: the corpus is hundreds of megabytes the compiler
-# never reads. It enters in the split and runtime stages below.
+# Only the source. No image holds a corpus: every one that serves reads
+# the published builds from a directory mounted at run time.
 COPY cmd/ cmd/
 COPY internal/ internal/
 
 # Static binaries so they run on a scratch base with no libc.
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/ ./cmd/instant-suggest ./cmd/instant-router ./cmd/shard-corpus
-
-# --- split stage -----------------------------------------------------------
-# Cuts the corpora along shards/table.json (docs/DESIGN.md 10.5.2) into
-# one file per shard, the short-prefix table and the manifest. Done in
-# the build rather than on the host so the shard set is configured by
-# the table alone: adding a range needs no generated files checked in
-# or kept around. The split is a ~3 s streaming pass, and the layer is
-# cached until the published build, the table or the source change, so
-# the shard and router images built from one context all share the
-# same manifest. Its build id is the release's, so /readyz on every
-# shard names the published build it serves.
-FROM build AS split
-COPY --from=corpus /out/ /in/
-COPY shards/table.json shards/table.json
-RUN /out/shard-corpus -data /in/corpus -table shards/table.json -out /out/shards -build-id "$(cat /in/BUILD_ID)"
-
-# --- shard stage -----------------------------------------------------------
-# One shard of a split build (docs/DESIGN.md 10.5): the server binary,
-# the manifest, and only this shard's slice of the corpus. Build with
-# --build-arg SHARD=<id> for an id in shards/table.json, and run with
-# `-manifest /app/data/manifest.json -shard <id>` — a build arg cannot
-# reach CMD, so the runner names the shard (compose.shard.yaml does).
-FROM scratch AS shard
-ARG SHARD
-WORKDIR /app
-
-COPY --from=build /out/instant-suggest /app/instant-suggest
-COPY --from=split /out/shards/manifest.json /app/data/manifest.json
-COPY --from=split /out/shards/${SHARD}/ /app/data/${SHARD}/
-
-EXPOSE 8080
-ENTRYPOINT ["/app/instant-suggest"]
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/ ./cmd/instant-suggest ./cmd/instant-router ./cmd/instant-events
 
 # --- router stage ----------------------------------------------------------
-# The edge of a sharded deployment: the router binary, the manifest and
-# the short-prefix table. Shard replicas are named at run time with one
-# `-shard <id>=<url>[,<url>...]` per shard.
+# The edge of a sharded deployment: the router binary alone. It reads
+# the manifest and the short-prefix table at startup from the builds
+# directory mounted read-only at /app/builds, so run it with
+# `-builds /app/builds -manifest <name shard-corpus printed>` and one
+# `-shard <id>=<url>` per shard. There is no CMD: the manifest names a
+# build, which the runner picks, not the image.
 FROM scratch AS router
 WORKDIR /app
 
 COPY --from=build /out/instant-router /app/instant-router
-COPY --from=split /out/shards/manifest.json /out/shards/short-prefix.json /app/data/
 
 EXPOSE 8080
 ENTRYPOINT ["/app/instant-router"]
-CMD ["-addr", ":8080", "-manifest", "/app/data/manifest.json"]
+
+# --- events stage ----------------------------------------------------------
+# Event capture (cmd/instant-events): the binary alone. It holds no
+# corpus and never reads one, so it builds from the build stage only and
+# needs no published build. It writes the hourly event files under
+# /app/events, which the runner mounts from wherever
+# `build-popularity rollup` reads them; without a mount they are lost
+# with the container. Run it with a fixed -name, since the default, the
+# host name, is a new container id after every recreate and a crashed
+# writer's unfinished file is only finished by a writer of the same
+# name.
+FROM scratch AS events
+WORKDIR /app
+
+COPY --from=build /out/instant-events /app/instant-events
+
+EXPOSE 8080
+ENTRYPOINT ["/app/instant-events"]
+CMD ["-addr", ":8080", "-dir", "/app/events", "-name", "events"]
 
 # --- runtime stage ---------------------------------------------------------
-# The default, unsharded image: the whole corpus in one process. Last so
-# a plain `podman build .` still produces it.
+# The default image: the server binary alone, for one process holding a
+# whole build or one shard of it. Last so a plain `podman build .`
+# produces it. It reads the published builds directory
+# (`build-popularity publish -builds`) mounted read-only at /app/builds,
+# once at startup, and never again:
+#
+#   whole build:  -builds /app/builds -build <id>
+#   one shard:    -builds /app/builds -manifest <name> -shard <id>
+#
+# where <id> is a build id (LATEST names the published one) and <name>
+# what `shard-corpus` printed. The runner pins the build, not the image,
+# so a new build is a restart with new flags, not a new image, and every
+# process of a deployment is started on the same one. There is no CMD,
+# since no default build would be right.
 FROM scratch
 WORKDIR /app
 
 COPY --from=build /out/instant-suggest /app/instant-suggest
 
-# Baked in rather than mounted: the server streams every .jsonl in this
-# directory into an in-memory radix tree at startup and never reads them
-# again, so the corpus has to be present in the image for the process
-# to start. It is the published build, picked in the corpus stage.
-COPY --from=corpus /out/corpus/ /app/data/
-
 EXPOSE 8080
-
-# Bind to all interfaces so the mapped port is reachable from the host.
 ENTRYPOINT ["/app/instant-suggest"]
-CMD ["-addr", ":8080", "-data", "/app/data"]

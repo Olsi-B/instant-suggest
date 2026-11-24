@@ -1,92 +1,96 @@
-# Sharded local run: shards cut by shards/table.json at image build time,
-# router in front, and event capture beside it on ${EVENTS_PORT}, writing
-# into ./_events for `make corpus` to roll up. Limits are sized for one podman machine,
-# not production: GOMEMLIMIT ~1.15x resting size (re-measure via
-# /debug/runtime after a table change), GOGC=off on shards since their heap
-# is static, GOMAXPROCS=1 to avoid CFS throttling on a one-CPU quota, and
-# 606x publishes pprof for profiling from the host — never in production.
+# Sharded local run: six shards and the router in front, serving one
+# published build, and event capture beside it on ${EVENTS_PORT}, writing
+# into ./_events for `make corpus` to roll up. 606x publishes pprof for
+# profiling from the host — never in production.
+#
+# No image holds a corpus. The shards and the router read the published
+# builds directory, ${BUILDS_DIR} (default ./_build/builds), mounted
+# read-only at /app/builds, once at startup. MANIFEST picks the build and
+# the table: the manifest's name in that directory, which `make shards`
+# planned and `make manifest` prints for the published build. It is
+# required, so every container starts on the same build:
+#
+#   MANIFEST=$(make -s manifest) podman compose -f compose.shard.yaml up -d
+#
+# A new build is the same command after `make corpus`: it changes the
+# containers' command, not their image. Adding a shard is a table range,
+# `make shards`, a service block here and a router -shard flag.
+#
+# Limits are for one podman machine (7 CPUs, 7.45 GiB), not production.
+# Measured 2026-11-23 with every prefix of sampled queries as load from
+# inside the VM (~43k req/s, p99 20 ms on the 5M-query _data corpus):
+#
+# - cpus is each service's share of a fully busy VM, rounded up to whole
+#   CPUs. The router used 1.8 cores and a shard 0.25 at that rate, so 7
+#   busy CPUs give the router ~3.5 and a shard ~0.5: no limit binds before
+#   the VM does, and each only stops a runaway from starving the rest.
+# - GOMAXPROCS=1 wherever cpus is 1. Without it the runtime picks 2 (its
+#   default from a CPU limit is never below 2), the quota throttles the
+#   second thread, and the same load ran ~15% slower with a worse p99.
+# - Shards run GOGC=off with GOMEMLIMIT at 2x the largest shard's live
+#   heap: the same footprint GOGC=100 settles at, but the 280 MiB tree is
+#   marked only when the limit fills (~4 times per 30 s at that load, each
+#   ~1 CPU-second) and never grows past it. A shard's live heap is ~350
+#   bytes per query, so SHARD_GOMEMLIMIT is ~700 B x its largest shard's
+#   queries, and at least 32 MiB, under which the runtime's own ~10 MiB
+#   dominates. The defaults fit _data; .env.example has the values for a
+#   build of a few thousand queries, such as one rolled up from events.
+# - The router and events keep GOGC=100, since their heaps are small and
+#   churn fast; GOMEMLIMIT there is ~2x their peak (router 50-74 MiB with
+#   256 connections, events 13 MiB), a ceiling that binds only on a surge.
+# - mem_limit is GOMEMLIMIT + 64 MiB for what the runtime does not count
+#   (binary, the corpus file's page cache at startup). A shard whose corpus
+#   outgrows its GOMEMLIMIT is OOM-killed and restarted, visibly, instead
+#   of taking the VM down. The defaults total ~4.1 GiB.
 
-x-shard-build: &shard-build
+x-server-build: &server-build
   context: .
   dockerfile: Containerfile
-  target: shard
 
 x-shard: &shard
   restart: unless-stopped
   cpus: "1"
+  mem_limit: ${SHARD_MEM_LIMIT:-640m}
+  environment: {
+    GOMEMLIMIT: "${SHARD_GOMEMLIMIT:-576MiB}",
+    GOGC: "off",
+    GOMAXPROCS: 1
+  }
+  # Every shard runs the one server image; the flags pick its shard.
+  image: instant-suggest:server
+  build: *server-build
+  volumes: [ "${BUILDS_DIR:-./_build/builds}:/app/builds:ro" ]
 
 services:
   s0:
     <<: *shard
-    image: instant-suggest:shard-s0
-    build: { <<: *shard-build, args: { SHARD: s0 } }
-    environment: {
-      GOMEMLIMIT: 470MiB,
-      GOGC: "off",
-      GOMAXPROCS: 1
-    }
     ports: [ "6060:6060" ]
-    command: [ "-addr", ":8080", "-debug-addr", ":6060", "-manifest", "/app/data/manifest.json", "-shard", "s0", "-log-level", "${LOG_LEVEL:-info}" ]
+    command: [ "-addr", ":8080", "-debug-addr", ":6060", "-builds", "/app/builds", "-manifest", "${MANIFEST:?set MANIFEST to what make manifest prints}", "-shard", "s0", "-log-level", "${LOG_LEVEL:-info}" ]
 
   s1:
     <<: *shard
-    image: instant-suggest:shard-s1
-    build: { <<: *shard-build, args: { SHARD: s1 } }
-    environment: {
-      GOMEMLIMIT: 470MiB,
-      GOGC: "off",
-      GOMAXPROCS: 1
-    }
     ports: [ "6061:6060" ]
-    command: [ "-addr", ":8080", "-debug-addr", ":6060", "-manifest", "/app/data/manifest.json", "-shard", "s1", "-log-level", "${LOG_LEVEL:-info}" ]
+    command: [ "-addr", ":8080", "-debug-addr", ":6060", "-builds", "/app/builds", "-manifest", "${MANIFEST:?set MANIFEST to what make manifest prints}", "-shard", "s1", "-log-level", "${LOG_LEVEL:-info}" ]
 
   s2:
     <<: *shard
-    image: instant-suggest:shard-s2
-    build: { <<: *shard-build, args: { SHARD: s2 } }
-    environment: {
-      GOMEMLIMIT: 470MiB,
-      GOGC: "off",
-      GOMAXPROCS: 1
-    }
     ports: [ "6062:6060" ]
-    command: [ "-addr", ":8080", "-debug-addr", ":6060", "-manifest", "/app/data/manifest.json", "-shard", "s2", "-log-level", "${LOG_LEVEL:-info}" ]
+    command: [ "-addr", ":8080", "-debug-addr", ":6060", "-builds", "/app/builds", "-manifest", "${MANIFEST:?set MANIFEST to what make manifest prints}", "-shard", "s2", "-log-level", "${LOG_LEVEL:-info}" ]
 
   s3:
     <<: *shard
-    image: instant-suggest:shard-s3
-    build: { <<: *shard-build, args: { SHARD: s3 } }
-    environment: {
-      GOMEMLIMIT: 470MiB,
-      GOGC: "off",
-      GOMAXPROCS: 1
-    }
     ports: [ "6063:6060" ]
-    command: [ "-addr", ":8080", "-debug-addr", ":6060", "-manifest", "/app/data/manifest.json", "-shard", "s3", "-log-level", "${LOG_LEVEL:-info}" ]
+    command: [ "-addr", ":8080", "-debug-addr", ":6060", "-builds", "/app/builds", "-manifest", "${MANIFEST:?set MANIFEST to what make manifest prints}", "-shard", "s3", "-log-level", "${LOG_LEVEL:-info}" ]
 
   s4:
     <<: *shard
-    image: instant-suggest:shard-s4
-    build: { <<: *shard-build, args: { SHARD: s4 } }
-    environment: {
-      GOMEMLIMIT: 470MiB,
-      GOGC: "off",
-      GOMAXPROCS: 1
-    }
     ports: [ "6064:6060" ]
-    command: [ "-addr", ":8080", "-debug-addr", ":6060", "-manifest", "/app/data/manifest.json", "-shard", "s4", "-log-level", "${LOG_LEVEL:-info}" ]
+    command: [ "-addr", ":8080", "-debug-addr", ":6060", "-builds", "/app/builds", "-manifest", "${MANIFEST:?set MANIFEST to what make manifest prints}", "-shard", "s4", "-log-level", "${LOG_LEVEL:-info}" ]
 
   s5:
     <<: *shard
-    image: instant-suggest:shard-s5
-    build: { <<: *shard-build, args: { SHARD: s5 } }
-    environment: {
-      GOMEMLIMIT: 470MiB,
-      GOGC: "off",
-      GOMAXPROCS: 1
-    }
     ports: [ "6065:6060" ]
-    command: [ "-addr", ":8080", "-debug-addr", ":6060", "-manifest", "/app/data/manifest.json", "-shard", "s5", "-log-level", "${LOG_LEVEL:-info}" ]
+    command: [ "-addr", ":8080", "-debug-addr", ":6060", "-builds", "/app/builds", "-manifest", "${MANIFEST:?set MANIFEST to what make manifest prints}", "-shard", "s5", "-log-level", "${LOG_LEVEL:-info}" ]
 
   router:
     build:
@@ -95,9 +99,11 @@ services:
       target: router
     image: instant-suggest:router
     restart: unless-stopped
+    volumes: [ "${BUILDS_DIR:-./_build/builds}:/app/builds:ro" ]
     environment:
-      GOMEMLIMIT: 512MiB
+      GOMEMLIMIT: 160MiB
     cpus: "4"
+    mem_limit: 224m
     ports:
       - "${PORT:-8080}:8080"
       - "6066:6060"
@@ -107,8 +113,10 @@ services:
       - ":8080"
       - "-debug-addr"
       - ":6060"
+      - "-builds"
+      - "/app/builds"
       - "-manifest"
-      - "/app/data/manifest.json"
+      - "${MANIFEST:?set MANIFEST to what make manifest prints}"
       - "-shard"
       - "s0=http://s0:8080"
       - "-shard"
@@ -133,15 +141,12 @@ services:
       target: events
     image: instant-suggest:events
     restart: unless-stopped
-    # Measured 2026-11-23: ~8 MB resting, 13 MB peak RSS under eight
-    # clients posting 64-event batches (~1M events, none dropped). The
-    # heap is the queue plus in-flight bodies, not a corpus, so the limit
-    # is headroom for bursts rather than ~1.15x resting size.
     environment: {
-      GOMEMLIMIT: 64MiB,
+      GOMEMLIMIT: 32MiB,
       GOMAXPROCS: 1
     }
     cpus: "1"
+    mem_limit: 96m
     ports:
       - "${EVENTS_PORT:-8081}:8080"
       - "6067:6060"

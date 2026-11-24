@@ -1,13 +1,15 @@
 // Package shard partitions the index's key space into ranges, one per
-// shard, and splits a corpus along them.
+// shard, and locates each range in a published corpus.
 //
 // A shard owns a contiguous, half-open range of normalized keys, and the
 // subtree under a prefix depends only on the keys that start with it, so
 // a tree built from a shard's slice of the corpus answers every prefix
-// in its range exactly as the whole tree would. The boundary table that
-// assigns ranges to shards is versioned and travels with the split
-// output in a manifest, so a router, a shard and the files it loads can
-// be checked against each other.
+// in its range exactly as the whole tree would. A published corpus is
+// sorted by normalized key, so each range is one run of whole lines in
+// it: a shard reads its byte spans of the one corpus rather than a copy
+// cut for it. The boundary table that assigns ranges to shards is
+// versioned and travels with those spans in a manifest, so a router, a
+// shard and the bytes it loads can be checked against each other.
 //
 // Ranges compare the normalized form of a query — see suggest.Normalize
 // — never the raw string. Routing on the raw string would send "Car"
@@ -112,10 +114,15 @@ func (t Table) Validate() error {
 // ShardFor returns the shard owning key, which must already be
 // normalized. It is a binary search over the ranges.
 func (t Table) ShardFor(key string) ID {
+	return t.Ranges[t.rangeIndex(key)].Shard
+}
+
+// rangeIndex returns the index in t.Ranges of the range holding key,
+// which must already be normalized.
+func (t Table) rangeIndex(key string) int {
 	// The ranges are sorted by Lo, so the owner is the last range whose
 	// Lo is not above key.
-	i := sort.Search(len(t.Ranges), func(i int) bool { return t.Ranges[i].Lo > key }) - 1
-	return t.Ranges[i].Shard
+	return sort.Search(len(t.Ranges), func(i int) bool { return t.Ranges[i].Lo > key }) - 1
 }
 
 // RangesOf returns the ranges owned by id, in table order. It is empty

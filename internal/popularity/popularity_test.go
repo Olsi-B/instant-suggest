@@ -1,10 +1,15 @@
 package popularity
 
 import (
+	"errors"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"testing/fstest"
 )
 
 const headerLine = `{"format":"popularity","version":1,"k":10,"generated_at":"2026-08-07T00:00:00Z"}`
@@ -599,5 +604,103 @@ func TestLinesStopEarly(t *testing.T) {
 	want := []string{headerLine, `{"q":"car","score":9}`}
 	if !slices.Equal(got, want) {
 		t.Errorf("Lines(%q) stopped after %q, want %q", path, got, want)
+	}
+}
+
+func TestDecode(t *testing.T) {
+	t.Parallel()
+
+	corpus := headerLine + "\n" + `{"q":"car","score":9}` + "\n" + `{"q":"cat","score":4}` + "\n" + `{"q":"dog","score":1}` + "\n"
+
+	t.Run("a run of lines cut from the middle decodes alone", func(t *testing.T) {
+		t.Parallel()
+
+		start := strings.Index(corpus, `{"q":"cat"`)
+		end := strings.Index(corpus, `{"q":"dog"`)
+		r := io.NewSectionReader(strings.NewReader(corpus), int64(start), int64(end-start))
+
+		got, err := collect(Decode(r, "cut"))
+		if err != nil {
+			t.Fatalf("Decode(cut) error = %v, want none", err)
+		}
+		if want := []Entry{{Query: "cat", Score: 4}}; !slices.Equal(got, want) {
+			t.Errorf("Decode(cut) = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("errors carry the name", func(t *testing.T) {
+		t.Parallel()
+
+		_, err := collect(Decode(strings.NewReader(`{"q":"car"}`+"\n"+`{not json`), "build/x.jsonl"))
+		if err == nil || !strings.HasPrefix(err.Error(), "build/x.jsonl:2:") {
+			t.Errorf("Decode(bad line) error = %v, want one starting %q", err, "build/x.jsonl:2:")
+		}
+	})
+}
+
+func TestReadHeaderFS(t *testing.T) {
+	t.Parallel()
+
+	fsys := fstest.MapFS{
+		"b/header-first.jsonl":  {Data: []byte("\n" + headerLine + "\n" + `{"q":"car"}`)},
+		"b/entries-first.jsonl": {Data: []byte(`{"q":"car"}` + "\n" + headerLine)},
+		"b/empty.jsonl":         {Data: []byte("")},
+		"b/malformed.jsonl":     {Data: []byte(`{"format":`)},
+	}
+
+	tests := map[string]struct {
+		name    string
+		want    Header
+		wantErr string
+	}{
+		"header first":     {name: "b/header-first.jsonl", want: Header{Format: "popularity", Version: 1, K: 10, GeneratedAt: "2026-08-07T00:00:00Z"}},
+		"entries first":    {name: "b/entries-first.jsonl"},
+		"empty":            {name: "b/empty.jsonl"},
+		"malformed header": {name: "b/malformed.jsonl", wantErr: "b/malformed.jsonl:1:"},
+		"missing file":     {name: "b/missing.jsonl", wantErr: "file does not exist"},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := ReadHeaderFS(fsys, tc.name)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("ReadHeaderFS(%q) error = %v, want one containing %q", tc.name, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ReadHeaderFS(%q) error = %v, want none", tc.name, err)
+			}
+			if got != tc.want {
+				t.Errorf("ReadHeaderFS(%q) = %+v, want %+v", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAllFS(t *testing.T) {
+	t.Parallel()
+
+	fsys := fstest.MapFS{
+		"b/corpus.jsonl": {Data: []byte(headerLine + "\n" + `{"q":"car","score":2}` + "\n" + `{"q":"cat","score":1}` + "\n")},
+		"b/bad.jsonl":    {Data: []byte(headerLine + "\n" + `{not json` + "\n")},
+	}
+
+	got, err := collect(AllFS(fsys, "b/corpus.jsonl"))
+	if err != nil {
+		t.Fatalf("AllFS(b/corpus.jsonl) error = %v, want none", err)
+	}
+	if want := []Entry{{Query: "car", Score: 2}, {Query: "cat", Score: 1}}; !slices.Equal(got, want) {
+		t.Errorf("AllFS(b/corpus.jsonl) = %+v, want %+v", got, want)
+	}
+
+	if _, err := collect(AllFS(fsys, "b/bad.jsonl")); err == nil || !strings.HasPrefix(err.Error(), "b/bad.jsonl:2:") {
+		t.Errorf("AllFS(b/bad.jsonl) error = %v, want one starting %q", err, "b/bad.jsonl:2:")
+	}
+	if _, err := collect(AllFS(fsys, "b/missing.jsonl")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("AllFS(b/missing.jsonl) error = %v, want %v", err, fs.ErrNotExist)
 	}
 }

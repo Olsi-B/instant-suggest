@@ -18,8 +18,8 @@ func TestLockedDirectory(t *testing.T) {
 	t.Parallel()
 
 	src, dir := t.TempDir(), t.TempDir()
-	publish(t, writeFile(t, src, "3.jsonl", dated(3)), dir, DefaultThresholds())
-	publish(t, writeFile(t, src, "4.jsonl", dated(4)), dir, DefaultThresholds())
+	publish(t, writeFile(t, src, "3.jsonl", dated(3)), dir)
+	publish(t, writeFile(t, src, "4.jsonl", dated(4)), dir)
 
 	// A second descriptor on the lock file stands in for another
 	// process: flock locks belong to the open file, not the process.
@@ -38,7 +38,7 @@ func TestLockedDirectory(t *testing.T) {
 	}
 
 	candidate := writeFile(t, src, "5.jsonl", dated(5))
-	if _, err := Publish(t.Context(), candidate, dir, DefaultThresholds()); !errors.Is(err, ErrLocked) {
+	if _, err := Publish(t.Context(), candidate, dir); !errors.Is(err, ErrLocked) {
 		t.Errorf("Publish while locked error = %v, want %v", err, ErrLocked)
 	}
 	if got := latest(t, dir); got != datedID(4) {
@@ -52,8 +52,30 @@ func TestLockedDirectory(t *testing.T) {
 	if err := syscall.Flock(int(other.Fd()), syscall.LOCK_UN); err != nil {
 		t.Fatalf("Flock(%q, LOCK_UN) error = %v, want none", path, err)
 	}
-	publish(t, candidate, dir, DefaultThresholds())
+	publish(t, candidate, dir)
 	if got := latest(t, dir); got != datedID(5) {
 		t.Errorf("LATEST = %q once unlocked, want %q", got, datedID(5))
 	}
+}
+
+// TestLockExcludesOtherHolders checks that a second Lock on the same
+// directory fails with ErrLocked until the first is released.
+func TestLockExcludesOtherHolders(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	unlock, err := Lock(dir)
+	if err != nil {
+		t.Fatalf("Lock(%q) error = %v, want none", dir, err)
+	}
+	if _, err := Lock(dir); !errors.Is(err, ErrLocked) {
+		t.Errorf("second Lock(%q) error = %v, want %v", dir, err, ErrLocked)
+	}
+	unlock()
+
+	again, err := Lock(dir)
+	if err != nil {
+		t.Fatalf("Lock(%q) after unlock error = %v, want none", dir, err)
+	}
+	again()
 }

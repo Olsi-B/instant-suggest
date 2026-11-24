@@ -228,27 +228,17 @@ func TestFromEventsErrors(t *testing.T) {
 
 	in := t.TempDir()
 	good := writeEvents(t, in, "good.jsonl", eventLine("2026-11-16T15:02:11Z", "search", "car"))
-	otherDay := writeEvents(t, in, "other.jsonl",
-		eventLine("2026-11-15T15:02:11Z", "search", "car"),
-		`not an event`,
-	)
 
 	tests := map[string]struct {
 		files   []string
 		opts    EventOptions
 		wantErr error // errAny means any error
 	}{
-		"no files":            {files: nil, opts: EventOptions{Day: day1116}, wantErr: errAny},
 		"no day":              {files: []string{good}, opts: EventOptions{}, wantErr: errAny},
 		"negative partitions": {files: []string{good}, opts: EventOptions{Day: day1116, Partitions: -1}, wantErr: errAny},
 		"too many partitions": {files: []string{good}, opts: EventOptions{Day: day1116, Partitions: maxPartitions + 1}, wantErr: errAny},
 		"negative workers":    {files: []string{good}, opts: EventOptions{Day: day1116, Workers: -1}, wantErr: errAny},
 		"missing file":        {files: []string{good, filepath.Join(in, "missing.jsonl")}, opts: EventOptions{Day: day1116}, wantErr: os.ErrNotExist},
-		"no events on the day": {
-			files:   []string{otherDay},
-			opts:    EventOptions{Day: day1116},
-			wantErr: errNoEvents,
-		},
 		"missing spill dir": {
 			files:   []string{good},
 			opts:    EventOptions{Day: day1116, SpillDir: filepath.Join(in, "missing")},
@@ -369,12 +359,68 @@ func TestFromEventsReadsEachFileOnce(t *testing.T) {
 	}
 }
 
+// TestFromEventsNoEvents checks that a day without a valid event, for
+// want of files or of events on it, replaces the day's rollup with one
+// of no rows rather than failing.
+func TestFromEventsNoEvents(t *testing.T) {
+	t.Parallel()
+
+	in := t.TempDir()
+	otherDay := writeEvents(t, in, "other.jsonl",
+		eventLine("2026-11-15T15:02:11Z", "search", "car"),
+		`not an event`,
+	)
+
+	tests := map[string]struct {
+		files        []string
+		wantFiles    int
+		wantOtherDay int64
+	}{
+		"no files":             {files: nil},
+		"no events on the day": {files: []string{otherDay}, wantFiles: 1, wantOtherDay: 1},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			out := t.TempDir()
+			existing := writeLines(t, `{"format":"rollup","version":1,"day":"2026-11-16"}`, `{"q":"kept","searches":1}`)
+			path := filepath.Join(out, "2026-11-16.jsonl")
+			if err := os.Rename(existing, path); err != nil {
+				t.Fatalf("Rename(%q, %q) error = %v, want none", existing, path, err)
+			}
+
+			stats, err := FromEvents(t.Context(), tc.files, out, EventOptions{Day: day1116})
+			if err != nil {
+				t.Fatalf("FromEvents(%q) error = %v, want none", tc.files, err)
+			}
+			if stats.Path != path || stats.Events != 0 || stats.Rows != 0 || stats.Files != tc.wantFiles || stats.OtherDay != tc.wantOtherDay {
+				t.Errorf("FromEvents(%q) stats = %+v, want path %s, %d files, 0 events, 0 rows, %d on other days",
+					tc.files, stats, path, tc.wantFiles, tc.wantOtherDay)
+			}
+			got, err := drain(path)
+			if err != nil {
+				t.Fatalf("Rows(%q) error = %v, want none", path, err)
+			}
+			if len(got) != 0 {
+				t.Errorf("Rows(%q) = %+v, want none", path, got)
+			}
+		})
+	}
+}
+
 func TestFromEventsCleanupFailure(t *testing.T) {
 	t.Parallel()
 
 	in := t.TempDir()
 	good := writeEvents(t, in, "good.jsonl", eventLine("2026-11-16T15:02:11Z", "search", "car"))
-	otherDay := writeEvents(t, in, "other.jsonl", eventLine("2026-11-15T15:02:11Z", "search", "car"))
+	// A directory passes the up-front Stat but fails the read, after
+	// the spill directory exists.
+	unreadable := filepath.Join(in, "dir.jsonl")
+	if err := os.Mkdir(unreadable, 0o755); err != nil {
+		t.Fatalf("Mkdir(%q) error = %v, want none", unreadable, err)
+	}
 
 	tests := map[string]struct {
 		files    []string
@@ -382,7 +428,7 @@ func TestFromEventsCleanupFailure(t *testing.T) {
 		wantRows []Row
 	}{
 		"rollup written": {files: []string{good}, wantRows: []Row{{Query: "car", Searches: 1}}},
-		"rollup failed":  {files: []string{otherDay}, wantErr: errNoEvents, wantRows: []Row{{Query: "kept", Searches: 1}}},
+		"rollup failed":  {files: []string{unreadable}, wantErr: errAny, wantRows: []Row{{Query: "kept", Searches: 1}}},
 	}
 
 	for name, tc := range tests {

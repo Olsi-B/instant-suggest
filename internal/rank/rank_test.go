@@ -70,8 +70,8 @@ func TestBuildScoresByDecayedActivity(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	// DESIGN.md's worked example: cardigan's three days at 0.5 per day
-	// score 52000 + 31000·0.5 + 18000·0.25 = 72000.
+	// Cardigan's three days at 0.5 per day, newest first, score
+	// 52000 + 31000·0.5 + 18000·0.25 = 72000.
 	rollups := []string{
 		writeRollup(t, dir, date(5), rollup.Row{Query: "cardigan", Searches: 18000}),
 		writeRollup(t, dir, date(6),
@@ -257,6 +257,31 @@ func TestBuildIsReproducible(t *testing.T) {
 	}
 	if !bytes.Equal(a, b) {
 		t.Errorf("two builds of the same rollups differ:\n%s\nvs\n%s", a, b)
+	}
+}
+
+// TestBuildEmptyRollups checks that rollups of no rows build a corpus of
+// no entries, with the usual header, rather than failing.
+func TestBuildEmptyRollups(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	rollups := []string{writeRollup(t, dir, date(6)), writeRollup(t, dir, date(7))}
+	out := filepath.Join(t.TempDir(), "popularity.jsonl")
+
+	result, err := Build(t.Context(), out, Options{Rollups: rollups})
+	if err != nil {
+		t.Fatalf("Build of empty rollups error = %v, want none", err)
+	}
+	if result.Entries != 0 {
+		t.Errorf("Build of empty rollups = %+v, want 0 entries", result)
+	}
+	header, entries := readCorpus(t, out)
+	if header.GeneratedAt != "2026-08-07T00:00:00Z" {
+		t.Errorf("header generated_at = %q, want the newest rollup's day", header.GeneratedAt)
+	}
+	if len(entries) != 0 {
+		t.Errorf("corpus entries = %+v, want none", entries)
 	}
 }
 

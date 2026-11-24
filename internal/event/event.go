@@ -30,8 +30,9 @@ import (
 
 const (
 	// MaxQueryBytes is the longest query, in bytes as captured, that an
-	// event may carry. Queries average ~20 characters (DESIGN.md §3);
-	// anything near this long is pasted text, not something to suggest.
+	// event may carry. Queries average ~20 characters, such as
+	// "cheap flights to rome"; anything near this long is pasted text,
+	// not something to suggest.
 	MaxQueryBytes = 256
 
 	// bom is the UTF-8 byte order mark some writers put at the start of
@@ -337,7 +338,8 @@ func AppendLine(b []byte, e Event) ([]byte, error) {
 // file, otherwise every .jsonl file beneath the directory, at any
 // depth, in lexical order, as jsonlfile.Under finds them. Events are
 // captured as <day>/<hour>/<writer>.jsonl, so a day's directory names
-// all of that day's files. A directory holding none is an error.
+// all of that day's files. A directory holding none is
+// jsonlfile.ErrNoFiles.
 func Files(path string) ([]string, error) {
 	return jsonlfile.Under(path)
 }

@@ -45,10 +45,10 @@ func wantID(body string) string {
 }
 
 // publish runs Publish and fails the test on any error.
-func publish(t *testing.T, candidate, dir string, th Thresholds) Report {
+func publish(t *testing.T, candidate, dir string) Report {
 	t.Helper()
 
-	r, err := Publish(t.Context(), candidate, dir, th)
+	r, err := Publish(t.Context(), candidate, dir)
 	if err != nil {
 		t.Fatalf("Publish(%q, %q) error = %v, want none (report %+v)", candidate, dir, err, r)
 	}
@@ -105,28 +105,24 @@ func queries(prefix string, n int) []string {
 	return entries
 }
 
-// TestPublishHonoursZeroMaxCountChange checks that a MaxCountChange of
-// 0 is used as given, allowing no change in entry count at all, rather
-// than standing for the default.
-func TestPublishHonoursZeroMaxCountChange(t *testing.T) {
+// TestPublishAllowsAnyCountChange checks that the gate does not limit
+// how far the entry count moves, only which first characters survive.
+func TestPublishAllowsAnyCountChange(t *testing.T) {
 	t.Parallel()
 
-	prev := corpus(queries("a", 10)...)
+	prev := corpus(append(queries("a", 10), queries("b", 10)...)...)
 
 	tests := map[string]struct {
 		body string
-		th   Thresholds
-		want []Check // nil means published
+		want float64
 	}{
-		"rejects a 10% change": {
-			// One more entry (+10%), well inside the default 20%.
-			body: corpus(queries("a", 11)...),
-			th:   Thresholds{MaxCountChange: 0},
-			want: []Check{CheckCount},
+		"grows tenfold": {
+			body: corpus(append(queries("a", 99), queries("b", 99)...)...),
+			want: 8.9,
 		},
-		"accepts the same count": {
-			body: corpus(append(queries("a", 9), `{"q":"azz","score":1}`)...),
-			th:   Thresholds{MaxCountChange: 0},
+		"shrinks to a tenth": {
+			body: corpus(`{"q":"a00","score":1}`, `{"q":"b00","score":1}`),
+			want: -0.9,
 		},
 	}
 
@@ -135,27 +131,14 @@ func TestPublishHonoursZeroMaxCountChange(t *testing.T) {
 			t.Parallel()
 
 			src, dir := t.TempDir(), t.TempDir()
-			publish(t, writeFile(t, src, "prev.jsonl", prev), dir, DefaultThresholds())
+			publish(t, writeFile(t, src, "prev.jsonl", prev), dir)
 
-			r, err := Publish(t.Context(), writeFile(t, src, "next.jsonl", tc.body), dir, tc.th)
-			if tc.want == nil {
-				if err != nil {
-					t.Fatalf("Publish(%+v) error = %v, want none (failures %+v)", tc.th, err, r.Failures)
-				}
-				if got := latest(t, dir); got != wantID(tc.body) {
-					t.Errorf("LATEST = %q, want the new build %q", got, wantID(tc.body))
-				}
-				return
+			r := publish(t, writeFile(t, src, "next.jsonl", tc.body), dir)
+			if got := latest(t, dir); got != wantID(tc.body) {
+				t.Errorf("LATEST = %q, want the new build %q", got, wantID(tc.body))
 			}
-			if !errors.Is(err, ErrRejected) {
-				t.Fatalf("Publish(%+v) error = %v, want %v", tc.th, err, ErrRejected)
-			}
-			var got []Check
-			for _, f := range r.Failures {
-				got = append(got, f.Check)
-			}
-			if !slices.Equal(got, tc.want) {
-				t.Errorf("Publish(%+v) failed checks %v, want %v", tc.th, got, tc.want)
+			if r.Previous == nil || math.Abs(r.Previous.CountChange-tc.want) > 1e-9 {
+				t.Errorf("Publish comparison = %+v, want CountChange %v", r.Previous, tc.want)
 			}
 		})
 	}
@@ -179,7 +162,7 @@ func TestPublishIDUsesTheHeaderDate(t *testing.T) {
 
 			body := strings.Replace(prevBody, "2026-08-07T00:00:00Z", tc.generatedAt, 1)
 			src, dir := t.TempDir(), t.TempDir()
-			r := publish(t, writeFile(t, src, "popularity.jsonl", body), dir, DefaultThresholds())
+			r := publish(t, writeFile(t, src, "popularity.jsonl", body), dir)
 
 			sum := sha256.Sum256([]byte(body))
 			want := tc.wantDate + "-" + hex.EncodeToString(sum[:])[:12]
@@ -196,7 +179,7 @@ func TestPublishFirstBuild(t *testing.T) {
 	src, dir := t.TempDir(), filepath.Join(t.TempDir(), "builds")
 	candidate := writeFile(t, src, "popularity.jsonl", prevBody)
 
-	r := publish(t, candidate, dir, DefaultThresholds())
+	r := publish(t, candidate, dir)
 
 	id := wantID(prevBody)
 	if r.BuildID != id || r.Entries != 3 || !r.Published || r.Unchanged || r.Previous != nil || len(r.Failures) != 0 {
@@ -234,9 +217,9 @@ func TestPublishSameBuildAgainIsUnchanged(t *testing.T) {
 
 	src, dir := t.TempDir(), t.TempDir()
 	candidate := writeFile(t, src, "popularity.jsonl", prevBody)
-	publish(t, candidate, dir, DefaultThresholds())
+	publish(t, candidate, dir)
 
-	r := publish(t, candidate, dir, DefaultThresholds())
+	r := publish(t, candidate, dir)
 	if !r.Published || !r.Unchanged || r.Previous != nil {
 		t.Errorf("second Publish of the same corpus = %+v, want Published and Unchanged with no comparison", r)
 	}
@@ -247,9 +230,9 @@ func TestPublishComparesWithThePublishedBuild(t *testing.T) {
 	t.Parallel()
 
 	src, dir := t.TempDir(), t.TempDir()
-	publish(t, writeFile(t, src, "prev.jsonl", prevBody), dir, DefaultThresholds())
+	publish(t, writeFile(t, src, "prev.jsonl", prevBody), dir)
 
-	r := publish(t, writeFile(t, src, "next.jsonl", nextBody), dir, DefaultThresholds())
+	r := publish(t, writeFile(t, src, "next.jsonl", nextBody), dir)
 
 	if got := latest(t, dir); got != wantID(nextBody) {
 		t.Errorf("LATEST = %q, want the new build %q", got, wantID(nextBody))
@@ -300,9 +283,9 @@ func TestPublishVanishedFirstCharacters(t *testing.T) {
 			t.Parallel()
 
 			src, dir := t.TempDir(), t.TempDir()
-			publish(t, writeFile(t, src, "prev.jsonl", prev), dir, DefaultThresholds())
+			publish(t, writeFile(t, src, "prev.jsonl", prev), dir)
 
-			r, err := Publish(t.Context(), writeFile(t, src, "next.jsonl", tc.body), dir, DefaultThresholds())
+			r, err := Publish(t.Context(), writeFile(t, src, "next.jsonl", tc.body), dir)
 			if tc.want == nil {
 				if err != nil {
 					t.Fatalf("Publish error = %v, want none (failures %+v)", err, r.Failures)
@@ -324,34 +307,19 @@ func TestPublishRejects(t *testing.T) {
 
 	tests := map[string]struct {
 		body string
-		th   Thresholds
 		want []Check
 	}{
-		"entry count grows too much": {
-			// 3 → 4 entries is +33%; a and b still begin queries.
-			body: corpus(
-				`{"q":"apple","score":10}`,
-				`{"q":"apricot","score":9}`,
-				`{"q":"banana","score":8}`,
-				`{"q":"cherry","score":7}`,
-			),
-			th:   DefaultThresholds(),
-			want: []Check{CheckCount},
-		},
-		"entry count shrinks too much": {
-			body: corpus(`{"q":"apple","score":10}`, `{"q":"banana","score":8}`),
-			th:   Thresholds{MaxCountChange: 0.1},
-			want: []Check{CheckCount},
-		},
 		"a first letter loses every query": {
 			body: corpus(`{"q":"apple","score":10}`, `{"q":"avocado","score":9}`, `{"q":"cherry","score":8}`),
-			th:   DefaultThresholds(),
 			want: []Check{CheckVanished},
 		},
-		"several checks fail together": {
+		"every first letter loses every query": {
 			body: corpus(`{"q":"cherry","score":8}`),
-			th:   DefaultThresholds(),
-			want: []Check{CheckCount, CheckVanished},
+			want: []Check{CheckVanished},
+		},
+		"emptied": {
+			body: corpus(),
+			want: []Check{CheckVanished},
 		},
 	}
 
@@ -360,9 +328,9 @@ func TestPublishRejects(t *testing.T) {
 			t.Parallel()
 
 			src, dir := t.TempDir(), t.TempDir()
-			publish(t, writeFile(t, src, "prev.jsonl", prevBody), dir, DefaultThresholds())
+			publish(t, writeFile(t, src, "prev.jsonl", prevBody), dir)
 
-			r, err := Publish(t.Context(), writeFile(t, src, "next.jsonl", tc.body), dir, tc.th)
+			r, err := Publish(t.Context(), writeFile(t, src, "next.jsonl", tc.body), dir)
 			if !errors.Is(err, ErrRejected) {
 				t.Fatalf("Publish error = %v, want %v (report %+v)", err, ErrRejected, r)
 			}
@@ -402,7 +370,6 @@ func TestPublishRefusesInvalidCorpus(t *testing.T) {
 		"no header":          {body: `{"q":"apple","score":1}` + "\n", wantErr: errNoHeader},
 		"another format":     {body: `{"format":"rollup","version":1,"day":"2026-08-07"}` + "\n", wantErr: errNoHeader},
 		"no generated_at":    {body: `{"format":"popularity","version":1,"k":10}` + "\n" + `{"q":"apple","score":1}` + "\n", wantErr: errNoGeneratedAt},
-		"header only":        {body: header + "\n", wantErr: errEmpty},
 		"out of order":       {body: corpus(`{"q":"banana","score":1}`, `{"q":"apple","score":1}`), wantErr: errOutOfOrder},
 		"duplicate query":    {body: corpus(`{"q":"apple","score":1}`, `{"q":"apple","score":2}`), wantErr: errOutOfOrder},
 		"not normalized":     {body: corpus(`{"q":"Apple","score":1}`), wantErr: errNotNormalized},
@@ -417,9 +384,9 @@ func TestPublishRefusesInvalidCorpus(t *testing.T) {
 			t.Parallel()
 
 			src, dir := t.TempDir(), t.TempDir()
-			publish(t, writeFile(t, src, "prev.jsonl", prevBody), dir, DefaultThresholds())
+			publish(t, writeFile(t, src, "prev.jsonl", prevBody), dir)
 
-			_, err := Publish(t.Context(), writeFile(t, src, "bad.jsonl", tc.body), dir, DefaultThresholds())
+			_, err := Publish(t.Context(), writeFile(t, src, "bad.jsonl", tc.body), dir)
 			switch {
 			case err == nil:
 				t.Fatal("Publish of an invalid corpus error = nil, want an error")
@@ -436,17 +403,45 @@ func TestPublishRefusesInvalidCorpus(t *testing.T) {
 	}
 }
 
+// TestPublishEmptyBuilds checks that a corpus of no entries publishes
+// like any other, and that the comparison after an empty build reports
+// no count change rather than dividing by its zero entries.
+func TestPublishEmptyBuilds(t *testing.T) {
+	t.Parallel()
+
+	src, dir := t.TempDir(), t.TempDir()
+	empty := corpus()
+
+	r := publish(t, writeFile(t, src, "empty.jsonl", empty), dir)
+	if r.BuildID != wantID(empty) || r.Entries != 0 || !r.Published || r.Previous != nil {
+		t.Errorf("first Publish of an empty corpus = %+v, want %s published with 0 entries and nothing to compare", r, wantID(empty))
+	}
+
+	r = publish(t, writeFile(t, src, "again.jsonl", empty), dir)
+	if !r.Unchanged {
+		t.Errorf("Publish of the same empty corpus = %+v, want Unchanged", r)
+	}
+
+	r = publish(t, writeFile(t, src, "grown.jsonl", prevBody), dir)
+	if r.Previous == nil || r.Previous.PreviousEntries != 0 || r.Previous.CountChange != 0 || len(r.Previous.Vanished) != 0 {
+		t.Errorf("Publish after an empty build compared %+v, want 0 previous entries and no change", r.Previous)
+	}
+	if id := latest(t, dir); id != wantID(prevBody) {
+		t.Errorf("LATEST = %q after growing from an empty build, want %q", id, wantID(prevBody))
+	}
+}
+
 func TestPublishRollsBack(t *testing.T) {
 	t.Parallel()
 
 	src, dir := t.TempDir(), t.TempDir()
 	first := writeFile(t, src, "first.jsonl", prevBody)
-	publish(t, first, dir, DefaultThresholds())
-	publish(t, writeFile(t, src, "second.jsonl", nextBody), dir, DefaultThresholds())
+	publish(t, first, dir)
+	publish(t, writeFile(t, src, "second.jsonl", nextBody), dir)
 
 	// Rolling back is publishing the older build's own file again.
 	old := filepath.Join(dir, wantID(prevBody), CorpusFile)
-	r := publish(t, old, dir, DefaultThresholds())
+	r := publish(t, old, dir)
 	if r.BuildID != wantID(prevBody) || r.Unchanged || r.Previous == nil || r.Previous.PreviousID != wantID(nextBody) {
 		t.Errorf("rollback Publish = %+v, want %s compared against %s", r, wantID(prevBody), wantID(nextBody))
 	}
@@ -467,14 +462,14 @@ func TestPublishBrokenPublishedBuild(t *testing.T) {
 	t.Parallel()
 
 	src, dir := t.TempDir(), t.TempDir()
-	publish(t, writeFile(t, src, "prev.jsonl", prevBody), dir, DefaultThresholds())
+	publish(t, writeFile(t, src, "prev.jsonl", prevBody), dir)
 	// Someone has truncated the published corpus since. Comparing with
 	// it is impossible, which is an error, not a pass.
-	writeFile(t, filepath.Join(dir, wantID(prevBody)), CorpusFile, header+"\n")
+	writeFile(t, filepath.Join(dir, wantID(prevBody)), CorpusFile, "")
 
-	_, err := Publish(t.Context(), writeFile(t, src, "next.jsonl", nextBody), dir, DefaultThresholds())
-	if !errors.Is(err, errEmpty) {
-		t.Fatalf("Publish against a truncated published build error = %v, want %v", err, errEmpty)
+	_, err := Publish(t.Context(), writeFile(t, src, "next.jsonl", nextBody), dir)
+	if !errors.Is(err, errNoHeader) {
+		t.Fatalf("Publish against a truncated published build error = %v, want %v", err, errNoHeader)
 	}
 	if id := latest(t, dir); id != wantID(prevBody) {
 		t.Errorf("LATEST = %q, want it left at %q", id, wantID(prevBody))
@@ -490,37 +485,13 @@ func TestPublishCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	if _, err := Publish(ctx, candidate, dir, DefaultThresholds()); !errors.Is(err, context.Canceled) {
+	if _, err := Publish(ctx, candidate, dir); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Publish with a cancelled context error = %v, want %v", err, context.Canceled)
 	}
 	if _, _, err := Latest(dir); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("Latest after a cancelled Publish error = %v, want %v", err, fs.ErrNotExist)
 	}
 	assertNoTempFiles(t, dir)
-}
-
-func TestPublishInvalidThresholds(t *testing.T) {
-	t.Parallel()
-
-	tests := map[string]Thresholds{
-		"negative max count change": {MaxCountChange: -0.1},
-		"NaN max count change":      {MaxCountChange: math.NaN()},
-	}
-
-	for name, th := range tests {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-
-			src, dir := t.TempDir(), t.TempDir()
-			candidate := writeFile(t, src, "popularity.jsonl", prevBody)
-			if _, err := Publish(t.Context(), candidate, dir, th); err == nil {
-				t.Errorf("Publish(%+v) error = nil, want an error", th)
-			}
-			if _, _, err := Latest(dir); !errors.Is(err, fs.ErrNotExist) {
-				t.Errorf("Latest after Publish(%+v) error = %v, want nothing published", th, err)
-			}
-		})
-	}
 }
 
 func TestLatest(t *testing.T) {
@@ -656,10 +627,10 @@ func TestPrune(t *testing.T) {
 
 			src, dir := t.TempDir(), t.TempDir()
 			for _, d := range tc.days {
-				publish(t, writeFile(t, src, fmt.Sprintf("%d.jsonl", d), dated(d)), dir, DefaultThresholds())
+				publish(t, writeFile(t, src, fmt.Sprintf("%d.jsonl", d), dated(d)), dir)
 			}
 			if tc.rollback != 0 {
-				publish(t, filepath.Join(dir, datedID(tc.rollback), CorpusFile), dir, DefaultThresholds())
+				publish(t, filepath.Join(dir, datedID(tc.rollback), CorpusFile), dir)
 			}
 			wantLatest := latest(t, dir)
 
@@ -687,9 +658,9 @@ func TestPruneOrdersOneDayByWhenWritten(t *testing.T) {
 	// Three builds as of the 7th, then a newer one that stays published.
 	bodies := []string{prevBody, nextBody, corpus(`{"q":"apple","score":10}`, `{"q":"avocado","score":9}`, `{"q":"blueberry","score":8}`)}
 	for i, b := range bodies {
-		publish(t, writeFile(t, src, fmt.Sprintf("%d.jsonl", i), b), dir, DefaultThresholds())
+		publish(t, writeFile(t, src, fmt.Sprintf("%d.jsonl", i), b), dir)
 	}
-	publish(t, writeFile(t, src, "newest.jsonl", dated(8)), dir, DefaultThresholds())
+	publish(t, writeFile(t, src, "newest.jsonl", dated(8)), dir)
 
 	// Written in the order nextBody, the third body, prevBody: so
 	// prevBody is the newest of the 7th and nextBody the oldest.
@@ -726,8 +697,8 @@ func TestPruneLeavesOtherFilesAlone(t *testing.T) {
 	t.Parallel()
 
 	src, dir := t.TempDir(), t.TempDir()
-	publish(t, writeFile(t, src, "3.jsonl", dated(3)), dir, DefaultThresholds())
-	publish(t, writeFile(t, src, "4.jsonl", dated(4)), dir, DefaultThresholds())
+	publish(t, writeFile(t, src, "3.jsonl", dated(3)), dir)
+	publish(t, writeFile(t, src, "4.jsonl", dated(4)), dir)
 	others := []string{
 		filepath.Join(dir, "notes"),                          // a directory not named like an id
 		filepath.Join(dir, "20260801-aaaaaaaaaaaa"),          // a file named like one
@@ -775,8 +746,8 @@ func TestPruneErrors(t *testing.T) {
 			t.Parallel()
 
 			src, dir := t.TempDir(), t.TempDir()
-			publish(t, writeFile(t, src, "3.jsonl", dated(3)), dir, DefaultThresholds())
-			publish(t, writeFile(t, src, "4.jsonl", dated(4)), dir, DefaultThresholds())
+			publish(t, writeFile(t, src, "3.jsonl", dated(3)), dir)
+			publish(t, writeFile(t, src, "4.jsonl", dated(4)), dir)
 			path := filepath.Join(dir, LatestFile)
 			if tc.latest == nil {
 				if err := os.Remove(path); err != nil {
@@ -807,8 +778,8 @@ func TestPruneCancelled(t *testing.T) {
 	t.Parallel()
 
 	src, dir := t.TempDir(), t.TempDir()
-	publish(t, writeFile(t, src, "3.jsonl", dated(3)), dir, DefaultThresholds())
-	publish(t, writeFile(t, src, "4.jsonl", dated(4)), dir, DefaultThresholds())
+	publish(t, writeFile(t, src, "3.jsonl", dated(3)), dir)
+	publish(t, writeFile(t, src, "4.jsonl", dated(4)), dir)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
@@ -817,5 +788,36 @@ func TestPruneCancelled(t *testing.T) {
 	}
 	if got, want := builds(t, dir), []string{datedID(3), datedID(4)}; !slices.Equal(got, want) {
 		t.Errorf("builds left = %v, want both %v", got, want)
+	}
+}
+
+func TestCorpusName(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		id      string
+		want    string
+		wantErr error
+	}{
+		"build id":        {id: "20261123-252ebe389c62", want: "20261123-252ebe389c62/popularity.jsonl"},
+		"empty":           {id: "", wantErr: errBadID},
+		"path traversal":  {id: "../20261123-252ebe389c62", wantErr: errBadID},
+		"uppercase hex":   {id: "20261123-252EBE389C62", wantErr: errBadID},
+		"trailing slash":  {id: "20261123-252ebe389c62/", wantErr: errBadID},
+		"short hash part": {id: "20261123-252ebe", wantErr: errBadID},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := CorpusName(tc.id)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("CorpusName(%q) error = %v, want %v", tc.id, err, tc.wantErr)
+			}
+			if got != tc.want {
+				t.Errorf("CorpusName(%q) = %q, want %q", tc.id, got, tc.want)
+			}
+		})
 	}
 }

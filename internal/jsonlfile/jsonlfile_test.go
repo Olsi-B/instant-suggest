@@ -1,6 +1,7 @@
 package jsonlfile
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -53,6 +54,8 @@ func TestInAndUnder(t *testing.T) {
 		path    string
 		want    []string
 		wantErr bool
+		// wantNoFiles is whether the error is ErrNoFiles.
+		wantNoFiles bool
 	}{
 		"In: files directly inside, in order": {find: In, path: dir, want: join("a.jsonl", "b.jsonl")},
 		"Under: files at any depth, in order": {
@@ -61,9 +64,9 @@ func TestInAndUnder(t *testing.T) {
 		},
 		"In: a file is itself, whatever its name":    {find: In, path: filepath.Join(dir, "notes.txt"), want: join("notes.txt")},
 		"Under: a file is itself, whatever its name": {find: Under, path: filepath.Join(dir, "09/notes.txt"), want: join("09/notes.txt")},
-		"In: only subdirectories":                    {find: In, path: filepath.Join(dir, "deep"), wantErr: true},
-		"Under: subdirectories with no files":        {find: Under, path: filepath.Join(dir, "deep"), wantErr: true},
-		"In: empty directory":                        {find: In, path: filepath.Join(dir, "empty"), wantErr: true},
+		"In: only subdirectories":                    {find: In, path: filepath.Join(dir, "deep"), wantErr: true, wantNoFiles: true},
+		"Under: subdirectories with no files":        {find: Under, path: filepath.Join(dir, "deep"), wantErr: true, wantNoFiles: true},
+		"In: empty directory":                        {find: In, path: filepath.Join(dir, "empty"), wantErr: true, wantNoFiles: true},
 		"Under: missing path":                        {find: Under, path: filepath.Join(dir, "missing"), wantErr: true},
 	}
 
@@ -74,6 +77,9 @@ func TestInAndUnder(t *testing.T) {
 			got, err := tc.find(tc.path)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("find(%q) error = %v, want error %t", tc.path, err, tc.wantErr)
+			}
+			if errors.Is(err, ErrNoFiles) != tc.wantNoFiles {
+				t.Errorf("find(%q) error = %v, want ErrNoFiles %t", tc.path, err, tc.wantNoFiles)
 			}
 			if !slices.Equal(got, tc.want) {
 				t.Errorf("find(%q) = %q, want %q", tc.path, got, tc.want)
