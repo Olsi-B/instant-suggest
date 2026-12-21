@@ -1,0 +1,48 @@
+# Runs the sharded setup locally: six shards behind a router, and event
+# capture beside them. Publish a build first, then start it:
+#
+#   make corpus
+#   MANIFEST=$(make -s manifest) podman compose up -d
+
+x-shard: &shard
+  image: instant-suggest:server
+  build: { context: ., dockerfile: Containerfile }
+  volumes: [ "./_build/builds:/app/builds:ro" ]
+  # The flags every shard shares; each service adds its own -shard.
+  entrypoint:
+    - /app/instant-suggest
+    - -builds=/app/builds
+    - -manifest=${MANIFEST:?run make manifest to get it}
+    - -log-level=${LOG_LEVEL:-info}
+
+services:
+  s0: { <<: *shard, command: [ "-shard=s0" ] }
+  s1: { <<: *shard, command: [ "-shard=s1" ] }
+  s2: { <<: *shard, command: [ "-shard=s2" ] }
+  s3: { <<: *shard, command: [ "-shard=s3" ] }
+  s4: { <<: *shard, command: [ "-shard=s4" ] }
+  s5: { <<: *shard, command: [ "-shard=s5" ] }
+
+  router:
+    image: instant-suggest:router
+    build: { context: ., dockerfile: Containerfile, target: router }
+    ports: [ "${PORT:-18080}:8080" ]
+    volumes: [ "./_build/builds:/app/builds:ro" ]
+    depends_on: [ s0, s1, s2, s3, s4, s5 ]
+    command:
+      - -builds=/app/builds
+      - -manifest=${MANIFEST:?run make manifest to get it}
+      - -log-level=${LOG_LEVEL:-info}
+      - -shard=s0=http://s0:8080
+      - -shard=s1=http://s1:8080
+      - -shard=s2=http://s2:8080
+      - -shard=s3=http://s3:8080
+      - -shard=s4=http://s4:8080
+      - -shard=s5=http://s5:8080
+
+  events:
+    image: instant-suggest:events
+    build: { context: ., dockerfile: Containerfile, target: events }
+    ports: [ "${EVENTS_PORT:-18081}:8080" ]
+    volumes: [ "./_events:/app/events" ]
+    command: [ "-addr=:8080", "-dir=/app/events", "-name=events", "-log-level=${LOG_LEVEL:-info}" ]
