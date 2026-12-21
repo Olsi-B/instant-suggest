@@ -10,7 +10,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -28,37 +30,55 @@ import (
 const shutdownGrace = 5 * time.Second
 
 func main() {
-	addr := flag.String("addr", ":8081", "address to listen on")
-	debugAddr := flag.String("debug-addr", "", "address for the pprof and runtime-counter endpoints; off when empty")
-	dir := flag.String("dir", "_events", "directory the hourly event files are written under")
-	name := flag.String("name", "", "this writer's name in its file names; unique among writers sharing -dir (default the host name)")
-	queue := flag.Int("queue", 8192, "events that may wait for the disk before new ones are dropped")
-	flushEvery := flag.Duration("flush", time.Second, "longest an event is buffered before it is written to its file")
-	var logLevel slog.Level
-	flag.TextVar(&logLevel, "log-level", slog.LevelInfo, "minimum log level: debug, info, warn, or error")
-	flag.Parse()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// Restore default signal handling as soon as the first signal
+	// lands, so a second Ctrl-C during a slow drain kills the process.
+	context.AfterFunc(ctx, stop)
 
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel}))
+	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
+	// os.Exit skips deferred calls, so the signal handler is released
+	// here instead.
+	stop()
+	os.Exit(code)
+}
+
+// run serves events until ctx is done or a listener or the writer
+// fails, and returns the process's exit code: 0 after a clean stop, 1
+// after a failure and 2 for bad flags. It logs to out and prints flag
+// errors and usage to errOut.
+func run(ctx context.Context, args []string, out, errOut io.Writer) int {
+	flags := flag.NewFlagSet("instant-events", flag.ContinueOnError)
+	flags.SetOutput(errOut)
+	addr := flags.String("addr", ":8081", "address to listen on")
+	debugAddr := flags.String("debug-addr", "", "address for the pprof and runtime-counter endpoints; off when empty")
+	dir := flags.String("dir", "_events", "directory the hourly event files are written under")
+	name := flags.String("name", "", "this writer's name in its file names; unique among writers sharing -dir (default the host name)")
+	queue := flags.Int("queue", 8192, "events that may wait for the disk before new ones are dropped")
+	flushEvery := flags.Duration("flush", time.Second, "longest an event is buffered before it is written to its file")
+	var logLevel slog.Level
+	flags.TextVar(&logLevel, "log-level", slog.LevelInfo, "minimum log level: debug, info, warn, or error")
+	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
+		return 0
+	} else if err != nil {
+		// The flag set has already printed the problem and its usage.
+		return 2
+	}
+
+	logger := slog.New(slog.NewJSONHandler(out, &slog.HandlerOptions{Level: logLevel}))
 
 	if *name == "" {
 		host, err := os.Hostname()
 		if err != nil {
 			logger.Error("no -name given and the host name is unavailable", slog.Any("error", err))
-			os.Exit(2)
+			return 2
 		}
 		*name = host
 	}
 	w, err := capture.New(capture.Options{Dir: *dir, Name: *name, Queue: *queue, FlushEvery: *flushEvery}, logger)
 	if err != nil {
 		logger.Error("invalid flags", slog.Any("error", err))
-		os.Exit(2)
+		return 2
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	// Restore default signal handling as soon as the first signal
-	// lands, so a second Ctrl-C during a slow drain kills the process.
-	context.AfterFunc(ctx, stop)
 
 	// The writer outlives the listeners: it is stopped only once they
 	// have shut down, so it takes events for as long as the grace lets
@@ -114,6 +134,7 @@ func main() {
 		logger.Error("event writer failed", slog.Any("error", writeErr))
 	}
 	if serveErr != nil || writeErr != nil {
-		os.Exit(1)
+		return 1
 	}
+	return 0
 }

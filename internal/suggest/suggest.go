@@ -1,3 +1,10 @@
+// Package suggest answers the service's one question: which popular
+// queries complete a prefix. It indexes popularity entries in a ranked
+// radix tree and returns the best completions by score.
+//
+// It also owns Normalize, the form of a query everything that stores,
+// orders or routes one must agree on. It knows nothing of HTTP;
+// internal/httpapi is the edge in front of it.
 package suggest
 
 import (
