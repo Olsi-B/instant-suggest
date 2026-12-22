@@ -108,10 +108,10 @@ func New(cfg Config) (*Router, error) {
 
 // TopK returns the best k completions of prefix. Short prefixes are
 // answered locally; the rest are asked of the owning shard. A shard
-// that does not answer yields no completions rather than an error: a
-// shorter suggestion list is an acceptable answer, a failed request is
-// not. There is no retry — the keystroke budget does not allow a
-// second attempt, and the next keystroke is one anyway.
+// that does not answer yields no completions rather than an error, so
+// an outage empties the list instead of breaking the search box. There
+// is no retry — the keystroke budget does not allow a second attempt,
+// and the next keystroke is one anyway.
 func (r *Router) TopK(ctx context.Context, prefix string, k int) []suggest.Completion {
 	if k <= 0 {
 		return nil

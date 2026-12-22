@@ -1,5 +1,5 @@
 {
-  "table_version": 2,
+  "table_version": 1,
   "ranges": [
     { "lo": "",   "hi": "cl", "shard": "s0" },
     { "lo": "cl", "hi": "g",  "shard": "s1" },
