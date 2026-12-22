@@ -200,3 +200,7 @@ Windows is not supported. The three servers (`instant-suggest`,
 diagnostics use `getrusage`. The offline tools (`build-popularity` and
 `shard-corpus`) compile, but `publish`, `prune` and shard planning fail
 because they lock the builds directory with `flock`.
+
+## License
+
+[MIT](LICENSE)
