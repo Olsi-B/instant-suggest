@@ -1,5 +1,6 @@
 # instant-suggest
 
+[![CI](https://github.com/Olsi-B/instant-suggest/actions/workflows/ci.yml/badge.svg)](https://github.com/Olsi-B/instant-suggest/actions/workflows/ci.yml)
 ![Go 1.27](https://img.shields.io/badge/Go-1.27-00ADD8?logo=go&logoColor=white)
 ![Dependencies: none](https://img.shields.io/badge/dependencies-none-2ea44f)
 ![Container image: scratch](https://img.shields.io/badge/image-scratch-555)
@@ -163,7 +164,9 @@ make test    # only the tests
 ```
 
 `make check` needs `goimports`, `golangci-lint` and `govulncheck`, and tells you
-how to install any that are missing.
+how to install any that are missing. CI runs vet, lint, the race-enabled
+tests on Linux and macOS, and the vulnerability scan for every push to `main`
+and every pull request, and again every week.
 
 There is more test code than production code. The central test is a fuzz target
 that compares the tree's cached rankings with a brute-force scan and sort. Others
