@@ -18,6 +18,12 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# The newest patch release of this Go line, as the Containerfile builds
+# with (golang:1.27). go.mod holds only the minimum, and a patch release
+# that fixes the standard library should reach CI without editing it.
+env:
+  GO_VERSION: "1.27"
+
 jobs:
   vet:
     name: Vet
@@ -28,7 +34,8 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
           # There is no go.sum: the module has no dependencies.
           cache-dependency-path: go.mod
       - run: make vet
@@ -42,7 +49,8 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
           cache-dependency-path: go.mod
       - uses: golangci/golangci-lint-action@v10.0.0
         with:
@@ -59,7 +67,8 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
           cache-dependency-path: go.mod
       # setup-go puts GOPATH/bin on PATH, where `make vuln` looks for it.
       - run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
@@ -80,6 +89,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
           cache-dependency-path: go.mod
       - run: make test
