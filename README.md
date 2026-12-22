@@ -27,7 +27,9 @@ sorts, locks or touches the disk.
 
 ## Numbers
 
-Measured on an Apple M4 Pro with 5 million synthetic queries.
+Measured on an Apple M4 Pro with 5 million synthetic queries. That dataset is
+not in the repo, and the in-process benchmarks skip any build of fewer than
+100,000 queries, the quick start's included.
 
 | In process | Time |
 | --- | --- |

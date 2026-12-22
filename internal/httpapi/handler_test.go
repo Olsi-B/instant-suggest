@@ -25,6 +25,13 @@ import (
 // production.
 const buildsDir = "../../_build/builds"
 
+// minBenchQueries is the smallest build BenchmarkHandler benchmarks. The
+// quick start publishes a handful of queries, against which its "wide"
+// and "mid" targets miss, so it would time three misses and say nothing
+// about the README's figures, which come from a 5-million-query build the
+// repo does not ship. It matches the suggest package's benchmark.
+const minBenchQueries = 100_000
+
 // handlerLoggingAt builds a handler over a small fixed corpus, with its
 // logger writing to the returned buffer at the given level.
 func handlerLoggingAt(t *testing.T, level slog.Level) (http.Handler, *bytes.Buffer) {
@@ -225,13 +232,17 @@ func TestHandlerUnencodableScoreIs500(t *testing.T) {
 // Logs go to io.Discard, so the debug case is the floor for that
 // setting — a real destination costs a write syscall on top.
 func BenchmarkHandler(b *testing.B) {
-	_, corpus, err := release.Latest(buildsDir)
+	id, corpus, err := release.Latest(buildsDir)
 	if err != nil {
 		b.Fatalf("release.Latest(%q) = %v, want no error; run make corpus to publish a build", buildsDir, err)
 	}
 	s, err := suggest.NewFromSeq(popularity.All(corpus))
 	if err != nil {
 		b.Fatalf("suggest.NewFromSeq(All(%q)) = %v, want no error", corpus, err)
+	}
+	if n := s.Len(); n < minBenchQueries {
+		b.Skipf("build %s has %d queries, fewer than the %d this benchmark needs; publish a larger build to reproduce the README's figures",
+			id, n, minBenchQueries)
 	}
 
 	levels := []struct {

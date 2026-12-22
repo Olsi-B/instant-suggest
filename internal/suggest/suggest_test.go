@@ -19,7 +19,15 @@ import (
 // that decides how big a subtree each prefix covers.
 const buildsDir = "../../_build/builds"
 
-// benchSuggester indexes the build published in buildsDir. It reads
+// minBenchQueries is the smallest build benchSuggester benchmarks. The
+// quick start publishes a handful of queries, against which the cases'
+// prefixes do not match and the numbers would say nothing about the
+// README's, which come from a 5-million-query build the repo does not
+// ship. A build this size is large enough for those prefixes to match.
+const minBenchQueries = 100_000
+
+// benchSuggester indexes the build published in buildsDir, skipping the
+// benchmark if it holds fewer than minBenchQueries queries. It reads
 // LATEST itself rather than through release.Latest, because release
 // imports this package.
 func benchSuggester(b *testing.B) *Suggester {
@@ -38,8 +46,9 @@ func benchSuggester(b *testing.B) *Suggester {
 	if err != nil {
 		b.Fatalf("NewFromSeq(All(%q)) = %v, want no error", corpus, err)
 	}
-	if s.Len() == 0 {
-		b.Fatalf("Len() = 0 after indexing %s, want > 0", corpus)
+	if n := s.Len(); n < minBenchQueries {
+		b.Skipf("build %s has %d queries, fewer than the %d this benchmark needs; publish a larger build to reproduce the README's figures",
+			strings.TrimSpace(string(id)), n, minBenchQueries)
 	}
 	b.Logf("tree loaded in %s", time.Since(start).String())
 	return s
