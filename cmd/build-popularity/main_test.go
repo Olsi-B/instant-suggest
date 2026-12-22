@@ -271,6 +271,39 @@ func TestRunRollupFailures(t *testing.T) {
 	}
 }
 
+func TestRunImportRequiredFlags(t *testing.T) {
+	t.Parallel()
+
+	data := writeCorpus(t, t.TempDir(), "c.jsonl", 3)
+	out := t.TempDir()
+
+	tests := map[string]struct {
+		args    []string
+		wantMsg string
+	}{
+		"no -data": {args: []string{"-out", out}, wantMsg: "-data is required"},
+		"no -out":  {args: []string{"-data", data}, wantMsg: "-out is required"},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var logs bytes.Buffer
+			logger := slog.New(slog.NewJSONHandler(&logs, nil))
+			code := runImport(t.Context(), logger, tc.args)
+
+			var record map[string]any
+			if err := json.Unmarshal(logs.Bytes(), &record); err != nil {
+				t.Fatalf("runImport(%q) logged %q, want one JSON record: %v", tc.args, logs.String(), err)
+			}
+			if code != 2 || record["msg"] != tc.wantMsg {
+				t.Errorf("runImport(%q) = exit %d, msg %q, want 2 and %q", tc.args, code, record["msg"], tc.wantMsg)
+			}
+		})
+	}
+}
+
 func TestRunPublish(t *testing.T) {
 	t.Parallel()
 

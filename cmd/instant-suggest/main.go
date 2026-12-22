@@ -31,11 +31,7 @@ import (
 // shutdownGrace bounds how long shutdown waits for in-flight requests.
 const shutdownGrace = 5 * time.Second
 
-// pathList collects a flag given more than once. Package flag prints
-// String as the value's default, and a flag.Value cannot carry a
-// multi-value one, so the real default is applied after Parse instead —
-// which also makes an explicit -data replace the defaults rather than
-// add to them.
+// pathList collects a flag given more than once.
 type pathList []string
 
 func (p *pathList) String() string { return strings.Join(*p, ", ") }
@@ -52,10 +48,9 @@ func (p *pathList) Set(v string) error {
 func main() {
 	addr := flag.String("addr", ":8080", "address to listen on")
 	debugAddr := flag.String("debug-addr", "", "address for the pprof and runtime-counter endpoints; off when empty")
-	defaultData := pathList{"_data"}
 
 	var flags sourceFlags
-	flag.Var(&flags.data, "data", "path to a JSONL popularity file, or a directory of them; repeat to index several (default "+defaultData.String()+" when -builds is not given)")
+	flag.Var(&flags.data, "data", "path to a JSONL popularity file, or a directory of them; repeat to index several. Excludes -builds")
 	flag.StringVar(&flags.builds, "builds", "", "published builds directory to serve from, as build-popularity publish writes it; read-only. Needs -build, or -manifest and -shard")
 	flag.StringVar(&flags.build, "build", "", "id of the build in -builds to serve whole")
 	flag.StringVar(&flags.manifest, "manifest", "", "name inside -builds of a shard manifest, as shard-corpus prints it; requires -shard")
@@ -70,9 +65,6 @@ func main() {
 	if err := flags.check(); err != nil {
 		logger.Error("invalid flags", slog.Any("error", err))
 		os.Exit(2)
-	}
-	if flags.builds == "" && len(flags.data) == 0 {
-		flags.data = defaultData
 	}
 
 	logger.Info("building the index...")
@@ -139,6 +131,9 @@ func (f sourceFlags) check() error {
 	if f.builds == "" {
 		if f.build != "" || f.manifest != "" || f.shard != "" {
 			return errors.New("-build, -manifest and -shard need -builds")
+		}
+		if len(f.data) == 0 {
+			return errors.New("nothing to serve: give -data, or -builds with -build or -manifest and -shard")
 		}
 		return nil
 	}

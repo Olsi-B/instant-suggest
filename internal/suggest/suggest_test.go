@@ -4,37 +4,42 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"instant-suggest/internal/popularity"
 )
 
-// corpusDir is the directory of popularity files cmd/instant-suggest
-// serves by default, relative to this package. Benchmarking against the
-// real corpora is the point: a synthetic key set would not reproduce
-// the branching factor that decides how big a subtree each prefix
-// covers.
-const corpusDir = "../../_data"
+// buildsDir is the builds directory `make corpus` publishes into,
+// relative to this package. Benchmarking against a real build is the
+// point: a synthetic key set would not reproduce the branching factor
+// that decides how big a subtree each prefix covers.
+const buildsDir = "../../_build/builds"
 
-// benchSuggester indexes every corpus in corpusDir the way
-// cmd/instant-suggest does.
+// benchSuggester indexes the build published in buildsDir. It reads
+// LATEST itself rather than through release.Latest, because release
+// imports this package.
 func benchSuggester(b *testing.B) *Suggester {
 	b.Helper()
 
-	corpora, err := popularity.Files(corpusDir)
+	latest := filepath.Join(buildsDir, "LATEST")
+	id, err := os.ReadFile(latest)
 	if err != nil {
-		b.Fatalf("popularity.Files(%q) = %v, want no error", corpusDir, err)
+		b.Fatalf("ReadFile(%q) = %v, want no error; run make corpus to publish a build", latest, err)
 	}
+	corpus := filepath.Join(buildsDir, strings.TrimSpace(string(id)), "popularity.jsonl")
 
 	b.Log("loading tree, it takes a while...")
 	start := time.Now()
-	s, err := NewFromSeq(popularity.AllFiles(corpora...))
+	s, err := NewFromSeq(popularity.All(corpus))
 	if err != nil {
-		b.Fatalf("NewFromSeq(AllFiles(%q)) = %v, want no error", corpora, err)
+		b.Fatalf("NewFromSeq(All(%q)) = %v, want no error", corpus, err)
 	}
 	if s.Len() == 0 {
-		b.Fatalf("Len() = 0 after indexing %d files, want > 0", len(corpora))
+		b.Fatalf("Len() = 0 after indexing %s, want > 0", corpus)
 	}
 	b.Logf("tree loaded in %s", time.Since(start).String())
 	return s

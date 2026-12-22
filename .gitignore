@@ -12,13 +12,8 @@ cover.out
 *.test
 *.prof
 
-# Generated corpora: ~100 MB each, over GitHub's per-file limit, and
-# reproducible with cmd/gen-popularity. Keep the directory so the
-# default -data path exists on a fresh checkout.
-/_data/*.jsonl
-
 # Output of cmd/build-popularity: daily rollups and built corpora, each
-# a few hundred MB, reproducible from _data with `build-popularity import`.
+# a few hundred MB, made from the captured events by `make corpus`.
 /_build/
 
 # Split output of cmd/shard-corpus: one copy of the corpora per build.

@@ -20,13 +20,13 @@ func TestSourceFlagsCheck(t *testing.T) {
 		flags   sourceFlags
 		wantErr string
 	}{
-		"defaults":                {},
-		"local data":              {flags: sourceFlags{data: pathList{"_data"}}},
+		"no source":               {wantErr: "nothing to serve"},
+		"local data":              {flags: sourceFlags{data: pathList{"corpora"}}},
 		"whole build":             {flags: sourceFlags{builds: "b", build: "id"}},
 		"one shard":               {flags: sourceFlags{builds: "b", manifest: "m", shard: "s0"}},
 		"build without builds":    {flags: sourceFlags{build: "id"}, wantErr: "need -builds"},
 		"manifest without builds": {flags: sourceFlags{manifest: "m", shard: "s0"}, wantErr: "need -builds"},
-		"data with builds":        {flags: sourceFlags{data: pathList{"_data"}, builds: "b", build: "id"}, wantErr: "cannot be given together"},
+		"data with builds":        {flags: sourceFlags{data: pathList{"corpora"}, builds: "b", build: "id"}, wantErr: "cannot be given together"},
 		"manifest without shard":  {flags: sourceFlags{builds: "b", manifest: "m"}, wantErr: "must be given together"},
 		"shard without manifest":  {flags: sourceFlags{builds: "b", build: "id", shard: "s0"}, wantErr: "must be given together"},
 		"build and manifest":      {flags: sourceFlags{builds: "b", build: "id", manifest: "m", shard: "s0"}, wantErr: "names its build"},

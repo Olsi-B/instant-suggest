@@ -14,15 +14,16 @@ import (
 	"testing"
 
 	"instant-suggest/internal/popularity"
+	"instant-suggest/internal/release"
 	"instant-suggest/internal/shard"
 	"instant-suggest/internal/suggest"
 )
 
-// corpusDir is the directory of popularity files cmd/instant-suggest
-// serves by default, relative to this package. The handler benchmark
-// runs over the real corpora so the lookup under it has the shape it
-// has in production.
-const corpusDir = "../../_data"
+// buildsDir is the builds directory `make corpus` publishes into,
+// relative to this package. The handler benchmark runs over the
+// published build so the lookup under it has the shape it has in
+// production.
+const buildsDir = "../../_build/builds"
 
 // handlerLoggingAt builds a handler over a small fixed corpus, with its
 // logger writing to the returned buffer at the given level.
@@ -224,13 +225,13 @@ func TestHandlerUnencodableScoreIs500(t *testing.T) {
 // Logs go to io.Discard, so the debug case is the floor for that
 // setting — a real destination costs a write syscall on top.
 func BenchmarkHandler(b *testing.B) {
-	corpora, err := popularity.Files(corpusDir)
+	_, corpus, err := release.Latest(buildsDir)
 	if err != nil {
-		b.Fatalf("popularity.Files(%q) = %v, want no error", corpusDir, err)
+		b.Fatalf("release.Latest(%q) = %v, want no error; run make corpus to publish a build", buildsDir, err)
 	}
-	s, err := suggest.NewFromSeq(popularity.AllFiles(corpora...))
+	s, err := suggest.NewFromSeq(popularity.All(corpus))
 	if err != nil {
-		b.Fatalf("suggest.NewFromSeq(AllFiles(%q)) = %v, want no error", corpora, err)
+		b.Fatalf("suggest.NewFromSeq(All(%q)) = %v, want no error", corpus, err)
 	}
 
 	levels := []struct {

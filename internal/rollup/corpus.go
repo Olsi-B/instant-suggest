@@ -41,9 +41,9 @@ type corpusEntry struct {
 // dir as <day>.jsonl, and returns them in day order. Each day's count
 // becomes that day's searches; corpora record no clicks.
 //
-// It is how the build is exercised before any real activity exists:
-// the generated corpora in _data already say what each query did on
-// each day. Queries are normalized, and those that normalize alike have
+// It brings corpora from before any events were captured into the
+// build: their "days" maps already say what each query did on each
+// day. Queries are normalized, and those that normalize alike have
 // their counts summed. Every entry must carry a non-empty "days" map
 // keyed by YYYY-MM-DD, or the import fails before anything is written.
 //

@@ -23,10 +23,6 @@ docs/
 shards/**
 !shards/table.json
 
-# The images serve the published build, not the generated corpora,
-# which are ~500 MB of context nothing in the build reads.
-_data/
-
 # build-popularity output. Only the published builds are read, by the
 # Containerfile's corpus stage; the rollups and the unpublished corpus
 # are ~1 GB it never reads. The dotfiles in builds/ are publish's lock

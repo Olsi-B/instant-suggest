@@ -13,11 +13,11 @@
 // hour too (-events events/2026-11-17/00) counts them; events outside
 // -day are skipped either way.
 //
-// import derives rollups from the per-day counts the generated corpora
-// in _data carry, which is how the build is exercised before real
-// activity exists:
+// import derives rollups from the per-day counts popularity corpora
+// carry, so corpora built elsewhere, or before any events were
+// captured, can be scored and published like captured activity:
 //
-//	build-popularity import -data _data -out _build/rollups
+//	build-popularity import -data corpora -out _build/rollups
 //
 // build scores the rollups inside a window of days, decaying each day
 // by its age, and writes one popularity corpus:
@@ -28,8 +28,9 @@
 // build then fails if that day's rollup is missing, rather than quietly
 // building from the days before it.
 //
-// The output is a corpus like any other: instant-suggest serves it with
-// -data, and shard-corpus splits it with -data.
+// The output is a corpus like any other, which instant-suggest can
+// serve with -data. Once published, shard-corpus plans its shards and
+// the servers read it from the builds directory.
 //
 // publish is the gate in front of serving. It validates a built corpus,
 // compares it with the build currently published in a builds directory,
@@ -277,17 +278,18 @@ func runRollup(ctx context.Context, logger *slog.Logger, args []string) int {
 func runImport(ctx context.Context, logger *slog.Logger, args []string) int {
 	fs := flag.NewFlagSet("import", flag.ContinueOnError)
 	var data pathList
-	fs.Var(&data, "data", "popularity corpus, or a directory of them, to import; repeat for several (default _data)")
+	fs.Var(&data, "data", "popularity corpus, or a directory of them, to import; repeat for several (required)")
 	out := fs.String("out", "", "directory to write one rollup per day into (required)")
 	if code := parseFlags(fs, args); code >= 0 {
 		return code
 	}
+	if len(data) == 0 {
+		logger.Error("-data is required")
+		return 2
+	}
 	if *out == "" {
 		logger.Error("-out is required")
 		return 2
-	}
-	if len(data) == 0 {
-		data = pathList{"_data"}
 	}
 
 	corpora, err := expand(data)
