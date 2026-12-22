@@ -1,10 +1,10 @@
 # Build output. `make build` drops the binaries in the repo root; the
 # Dockerfile builds its own copy inside the image.
 /instant-suggest
-/gen-popularity
 /shard-corpus
 /instant-router
 /build-popularity
+/instant-events
 /debug
 
 # Test and profiling artifacts (`make cover`, go test -cpuprofile, etc.).
@@ -16,8 +16,10 @@ cover.out
 # a few hundred MB, made from the captured events by `make corpus`.
 /_build/
 
-# Split output of cmd/shard-corpus: one copy of the corpora per build.
-# shards/table.json, the boundary table it is cut with, is kept.
+# Output of the old host-side split (shard-corpus -out shards), which
+# shard-corpus no longer writes: manifests now sit beside the published
+# corpus in _build/builds. Kept ignored so a leftover copy is never
+# committed; shards/table.json, the boundary table, is tracked.
 /shards/*/
 /shards/manifest.json
 /shards/short-prefix.json
@@ -29,3 +31,6 @@ cover.out
 .claude/
 .run/
 .env
+
+# Captured events from cmd/instant-events' default -dir.
+/_events/

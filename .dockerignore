@@ -1,9 +1,8 @@
 # Prebuilt host binaries (`make build`) — the image builds its own
 # inside the build stage.
 instant-suggest
-gen-popularity
 
-# Local compose settings; the image is configured by CMD, not .env.
+# Local compose settings; the images are configured by their run flags, not .env.
 .env
 
 # Editor / IDE / tooling state.
@@ -17,17 +16,18 @@ docs/
 # the binary from it.
 .git/
 
-# Output of a host-side `shard-corpus -out shards`: the images split the
-# corpora themselves in the Containerfile's split stage, and this copy
-# is another ~500 MB of context. Only shards/table.json is read.
-shards/**
-!shards/table.json
+# Boundary tables: read by shard-corpus on the host, never by an image.
+shards/
 
-# build-popularity output. Only the published builds are read, by the
-# Containerfile's corpus stage; the rollups and the unpublished corpus
-# are ~1 GB it never reads. The dotfiles in builds/ are publish's lock
-# and temp copies, which are never part of a build.
-_build/**
-!_build/builds/
-!_build/builds/**
-_build/builds/.*
+# build-popularity's output: rollups, built corpora, the published
+# builds. No image holds a corpus; the servers read the published builds
+# from a mounted directory.
+_build/
+
+# Captured events (cmd/instant-events -dir, mounted by compose.yaml):
+# input to the offline build on the host, never read by an image build.
+_events/
+
+# Profiles and runtime snapshots saved from -debug-addr during load
+# tests: a few hundred MB no image build reads.
+debug/
