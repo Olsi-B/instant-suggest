@@ -54,29 +54,44 @@ server's.
 ## Architecture
 
 ```mermaid
-flowchart LR
+flowchart TB
     client(["Client"])
 
     subgraph serve ["Serving: read-only, in memory"]
-        router["instant-router"]
+        router["instant-router<br/>answers short prefixes"]
         shards["instant-suggest<br/>one per key range"]
         router -->|"longer prefixes"| shards
     end
 
-    subgraph build ["Offline build"]
-        events["instant-events"] --> rollup["Daily rollup"]
-        rollup --> score["Decayed scores"]
-        score --> gate{"Release gate"}
-        gate --> plan["Shard plan"]
+    subgraph capture ["Capture: always on"]
+        events["instant-events"]
+        files[("hourly event files")]
+        events --> files
     end
+
+    subgraph build ["Offline build"]
+        rollup["build-popularity rollup<br/>one day of events"]
+        score["build-popularity build<br/>decayed popularity scores"]
+        gate{{"build-popularity publish<br/>release gate"}}
+        plan["shard-corpus<br/>shard plan"]
+        rollup --> score --> gate --> plan
+    end
+
+    builds[("Published builds<br/>one immutable<br/>directory per build")]
 
     client -->|"GET /v1/suggest"| router
     client -->|"POST /v1/events"| events
-    plan -.->|"published build, read at startup"| serve
+    files --> rollup
+    gate -->|"corpus"| builds
+    plan -->|"manifest, short-prefix table"| builds
+    router -.-> builds
+    shards -.->|"read once at startup"| builds
 ```
 
-The two halves share only a directory of immutable, published builds. A slow or
-failed build cannot slow down a suggestion.
+Serving shares nothing with the other two parts but the directory of published
+builds, so neither a slow build nor busy event capture can slow down a
+suggestion. Without shards, one `instant-suggest` serves a whole build and
+needs no router.
 
 | Binary | Job |
 | --- | --- |
